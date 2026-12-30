@@ -222,12 +222,163 @@ done:
     sb_loopback_close(lb);
 }
 
+// Browsers open spare connections and may split a request, and neither may block the callback.
+static void test_idle_and_split_connections(void) {
+    int idle[12];
+    for (int i = 0; i < 12; i++) idle[i] = -1;
+    int fd = -1;
+    SbLoopbackResult res;
+    SbLoopback *lb = sb_loopback_start(0u, NULL, NULL);
+    CHECK(lb != NULL);
+    SbLoopbackParams p = sb_loopback_params(lb);
+    for (int i = 0; i < 12; i++) {
+        idle[i] = dial(INADDR_LOOPBACK, p.port);
+        CHECK(idle[i] >= 0);
+    }
+    fd = dial(INADDR_LOOPBACK, p.port);
+    CHECK(fd >= 0);
+    char req[256];
+    int n = snprintf(req, sizeof(req), "GET /callback?code=split&state=%s HTTP/1.1\r\n\r\n", p.state);
+    for (int i = 0; i < n; i += 20) {
+        CHECK(send(fd, req + i, (size_t)(n - i < 20 ? n - i : 20), MSG_NOSIGNAL) > 0);
+        (void)poll(NULL, 0, 2);
+    }
+    CHECK(wait_done(lb, &res, 2000) == SB_LOOPBACK_CODE && strcmp(res.code, "split") == 0);
+    printf("PASS test_idle_and_split_connections\n");
+done:
+    for (int i = 0; i < 12; i++) if (idle[i] >= 0) close(idle[i]);
+    if (fd >= 0) close(fd);
+    sb_loopback_close(lb);
+}
+
+static void test_deadline_and_cancel(void) {
+    SbLoopbackResult res;
+    int before = atomic_load(&g_notified), fd = -1;
+    uint64_t t0 = os_lin_mono_ns();
+    SbLoopback *lb = sb_loopback_start(150u, on_done, &g_notified);
+    CHECK(lb != NULL);
+    uint16_t port = sb_loopback_params(lb).port;
+    fd = dial(INADDR_LOOPBACK, port); // A half-open request cannot extend the deadline.
+    CHECK(fd >= 0 && send(fd, "GET /callb", 10, MSG_NOSIGNAL) == 10);
+    CHECK(wait_done(lb, &res, 3000) == SB_LOOPBACK_TIMEOUT);
+    uint64_t took_ms = (os_lin_mono_ns() - t0) / 1000000uLL;
+    CHECK(took_ms >= 150uLL && took_ms < 2000uLL);
+    CHECK(dial(INADDR_LOOPBACK, port) == -1);
+    sb_loopback_close(lb);
+    lb = NULL;
+    CHECK(atomic_load(&g_notified) == before + 1);
+    close(fd);
+
+    lb = sb_loopback_start(0u, on_done, &g_notified);
+    CHECK(lb != NULL);
+    port = sb_loopback_params(lb).port;
+    fd = dial(INADDR_LOOPBACK, port);
+    CHECK(fd >= 0 && sb_loopback_poll(lb, &res) == SB_LOOPBACK_PENDING);
+    t0 = os_lin_mono_ns();
+    sb_loopback_close(lb);
+    lb = NULL;
+    CHECK(os_lin_mono_ns() - t0 < 1000000000uLL);
+    CHECK(dial(INADDR_LOOPBACK, port) == -1);
+    CHECK(atomic_load(&g_notified) == before + 1); // Cancel is silent.
+    printf("PASS test_deadline_and_cancel\n");
+done:
+    if (fd >= 0) close(fd);
+    sb_loopback_close(lb);
+}
+
+static void test_redact_url(void) {
+    static const char *const kCases[][2] = {
+        { "http://127.0.0.1:3773/oauth/mcp/authorize?code=c1&state=s1", "http://127.0.0.1:3773/oauth/mcp/authorize?[redacted]" },
+        { "https://example.com/threads/env-1/thread-1", "https://example.com/threads/[redacted]" },
+        { "https://example.com/a/Threads/env-1/thread-1?x=1#y", "https://example.com/a/Threads/[redacted]" },
+        { "https://example.com/cb#access_token=t1", "https://example.com/cb#[redacted]" },
+        { "https://example.com/cb?next=/threads/env-1", "https://example.com/cb?[redacted]" },
+        { "https://example.com/docs/page", "https://example.com/docs/page" },
+        { "https://example.com/threads", "https://example.com/threads" },
+        { "", "" },
+    };
+    char out[256], small[24];
+    for (size_t i = 0u; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+        os_lin_redact_url(kCases[i][0], out, sizeof(out));
+        if (strcmp(out, kCases[i][1]) != 0) fprintf(stderr, "%s: got %s\n", kCases[i][0], out);
+        CHECK(strcmp(out, kCases[i][1]) == 0);
+    }
+    os_lin_redact_url("https://example.com/long/path?code=c1", small, sizeof(small));
+    CHECK(strcmp(small, "https://example.com/lon") == 0);
+    printf("PASS test_redact_url\n");
+done:;
+}
+
+// Run the real openers and a whole callback with debug logging on, then search everything logged.
+static void test_nothing_secret_is_logged(void) {
+    char dir[] = "/tmp/sb-oauth-loopback.XXXXXX", opener[64] = "", log[4096] = "";
+    FILE *cap = tmpfile();
+    int saved_out = dup(STDOUT_FILENO), saved_err = dup(STDERR_FILENO);
+    SbLoopback *lb = NULL;
+    char *old_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
+    CHECK(cap && saved_out >= 0 && saved_err >= 0 && old_path && mkdtemp(dir));
+    snprintf(opener, sizeof(opener), "%s/xdg-open", dir);
+    FILE *f = fopen(opener, "w");
+    CHECK(f != NULL);
+    fputs("#!/bin/sh\nexit 0\n", f);
+    fclose(f);
+    CHECK(chmod(opener, 0700) == 0);
+    setenv("PATH", dir, 1);
+    setenv("SWITCHBLADE_DEBUG", "1", 1);
+
+    fflush(stdout);
+    dup2(fileno(cap), STDOUT_FILENO);
+    dup2(fileno(cap), STDERR_FILENO);
+    static const char kAuth[] = "http://127.0.0.1:3773/oauth/mcp/authorize?code=secret-code&state=secret-state";
+    static const char kThread[] = "https://example.com/threads/secret-env/secret-thread";
+    (void)switchblade_mac_open_url((const uint8_t *)kAuth, sizeof(kAuth) - 1u);
+    (void)switchblade_mac_open_url((const uint8_t *)kThread, sizeof(kThread) - 1u);
+    (void)switchblade_mac_open_app_url((const uint8_t *)kAuth, sizeof(kAuth) - 1u);
+    lb = sb_loopback_start(0u, NULL, NULL);
+    SbLoopbackParams p = { 0 };
+    bool leaked = false, finished = false;
+    if (lb) {
+        SbLoopbackResult res;
+        p = sb_loopback_params(lb);
+        (void)get(&p, "/callback?code=secret-code&state=wrong");
+        (void)get(&p, "/callback?code=secret-code&state=$S");
+        finished = wait_done(lb, &res, 2000) == SB_LOOPBACK_CODE;
+    }
+    fflush(stdout);
+    dup2(saved_out, STDOUT_FILENO);
+    dup2(saved_err, STDERR_FILENO);
+
+    rewind(cap);
+    size_t n = fread(log, 1u, sizeof(log) - 1u, cap);
+    log[n] = '\0';
+    CHECK(finished);
+    CHECK(strstr(log, "open_url: http://127.0.0.1:3773/oauth/mcp/authorize?[redacted]\n") != NULL);
+    CHECK(strstr(log, "open_url: https://example.com/threads/[redacted]\n") != NULL);
+    leaked = strstr(log, "secret-") || strstr(log, p.state) || strstr(log, p.verifier);
+    CHECK(!leaked);
+    printf("PASS test_nothing_secret_is_logged\n");
+done:
+    sb_loopback_close(lb);
+    unsetenv("SWITCHBLADE_DEBUG");
+    if (old_path) setenv("PATH", old_path, 1);
+    free(old_path);
+    if (opener[0]) unlink(opener);
+    rmdir(dir);
+    if (cap) fclose(cap);
+    if (saved_out >= 0) close(saved_out);
+    if (saved_err >= 0) close(saved_err);
+}
+
 int main(void) {
     int fds = count_entries("/proc/self/fd"), threads = count_entries("/proc/self/task");
     test_pkce_vector();
     test_params();
     test_rejects_then_accepts_once();
     test_access_denied();
+    test_idle_and_split_connections();
+    test_deadline_and_cancel();
+    test_redact_url();
+    test_nothing_secret_is_logged();
 
     // The kernel may list a joined thread for a moment longer, so give the counts time to settle.
     int fds_after = 0, threads_after = 0;
