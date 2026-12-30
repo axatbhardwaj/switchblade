@@ -54,6 +54,7 @@ size_t   os_lin_sysmon_battery_from(const char *root, char *buf, size_t cap);
 size_t   os_lin_sysmon_net_from(const char *proc_net_dev, const char *sys_net_root, char *buf, size_t cap);
 uint32_t os_lin_proc_cpu_x10_from(const char *proc_root, uint64_t pid, uint64_t now_ns);
 uint32_t os_lin_proc_cpu_x10(uint64_t pid, uint64_t now_ns);
+void     os_lin_redact_url(const char *url, char *out, size_t cap);
 bool     os_lin_active_app(char *id_out, size_t id_sz, char *name_out, size_t name_sz);
 void     switchblade_http_shutdown(uint64_t host);
 

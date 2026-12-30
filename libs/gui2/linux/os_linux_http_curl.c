@@ -62,6 +62,7 @@ SbHttpHopResult sb_http_run_hop(SbHttpJob *j, const char *resolve_arg, uint64_t 
     bool no_redirect = (j->flags & SWITCHBLADE_HTTP_NO_REDIRECT) != 0uLL;
     bool stop_head = !is_stream && (j->flags & SWITCHBLADE_HTTP_STOP_HEAD) != 0uLL;
     bool public_only = (j->flags & SWITCHBLADE_HTTP_PUBLIC_ONLY) != 0uLL;
+    bool no_proxy = public_only || (j->flags & SWITCHBLADE_HTTP_NO_PROXY) != 0uLL;
     bool retain_metrics = (j->flags & SWITCHBLADE_HTTP_RETAIN_METRICS) != 0uLL;
     bool is_head = (strcmp(j->method, "HEAD") == 0);
     bool has_body = !is_head && j->body != NULL && j->body_len > 0u;
@@ -129,13 +130,13 @@ SbHttpHopResult sb_http_run_hop(SbHttpJob *j, const char *resolve_arg, uint64_t 
     if (is_stream || stop_head) {
         argv[ac++] = (char *)"--no-buffer";
     }
-    if (public_only) {
+    if (no_proxy) {
         argv[ac++] = (char *)"--noproxy";
         argv[ac++] = (char *)"*";
-        if (resolve_arg && resolve_arg[0]) {
-            argv[ac++] = (char *)"--resolve";
-            argv[ac++] = (char *)resolve_arg;
-        }
+    }
+    if (public_only && resolve_arg && resolve_arg[0]) {
+        argv[ac++] = (char *)"--resolve";
+        argv[ac++] = (char *)resolve_arg;
     }
     if (is_head) {
         argv[ac++] = (char *)"--head";
@@ -350,7 +351,7 @@ SbHttpHopResult sb_http_run_hop(SbHttpJob *j, const char *resolve_arg, uint64_t 
                                 uint8_t hflags = peer_str ? 4u : 0u;
                                 size_t mlen = sb_http_format_meta(
                                     j->meta_buf, sizeof(j->meta_buf),
-                                    j->resp_location, j->resp_ctype, j->resp_etag, peer_str
+                                    j->resp_location, j->resp_ctype, j->resp_etag, peer_str, j->resp_session
                                 );
                                 if (!sb_http_push_frame(j, (uint8_t)'H', hflags, status,
                                                         (const uint8_t *)j->meta_buf, mlen, NULL, 0u)) {
@@ -493,13 +494,13 @@ SbHttpHopResult sb_http_run_hop(SbHttpJob *j, const char *resolve_arg, uint64_t 
     if (got_headers && (truncated || exited_ok)) {
         uint8_t rf = (truncated ? 1u : 0u) | (peer_str ? 4u : 0u);
         if (is_stream) {
-            size_t mlen = peer_str ? sb_http_format_meta(j->meta_buf, sizeof(j->meta_buf), NULL, NULL, NULL, peer_str) : 0u;
+            size_t mlen = peer_str ? sb_http_format_meta(j->meta_buf, sizeof(j->meta_buf), NULL, NULL, NULL, peer_str, NULL) : 0u;
             (void)sb_http_push_frame(j, (uint8_t)'D', rf, status,
                                      mlen > 0u ? (const uint8_t *)j->meta_buf : NULL, mlen, NULL, 0u);
         } else {
             size_t mlen = sb_http_format_meta(
                 j->meta_buf, sizeof(j->meta_buf),
-                j->resp_location, j->resp_ctype, j->resp_etag, peer_str
+                j->resp_location, j->resp_ctype, j->resp_etag, peer_str, j->resp_session
             );
             (void)sb_http_push_frame(j, (uint8_t)'R', rf, status,
                                      mlen > 0u ? (const uint8_t *)j->meta_buf : NULL, mlen,

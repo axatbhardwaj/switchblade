@@ -301,6 +301,7 @@ bool sb_http_parse_hdr_block(const uint8_t *buf, size_t len, SbHttpJob *j, SbHtt
     j->resp_location[0] = '\0';
     j->resp_ctype[0] = '\0';
     j->resp_etag[0] = '\0';
+    j->resp_session[0] = '\0';
     if (!buf || len < 10u || memcmp(buf, "HTTP/", 5) != 0) return false;
 
     const uint8_t *end = buf + len;
@@ -355,6 +356,10 @@ bool sb_http_parse_hdr_block(const uint8_t *buf, size_t len, SbHttpJob *j, SbHtt
                     sb_http_copy_hdr_val(j->resp_ctype, sizeof(j->resp_ctype), vp, vlen);
                 } else if (nlen == 4u && strncasecmp((const char *)p, "etag", 4) == 0) {
                     sb_http_copy_hdr_val(j->resp_etag, sizeof(j->resp_etag), vp, vlen);
+                } else if (nlen == 14u && strncasecmp((const char *)p, "mcp-session-id", 14) == 0) {
+                    // Drop an oversized id: a shortened one would name a different session.
+                    if (vlen >= sizeof(j->resp_session)) j->resp_session[0] = '\0';
+                    else sb_http_copy_hdr_val(j->resp_session, sizeof(j->resp_session), vp, vlen);
                 }
             }
         }
@@ -433,12 +438,13 @@ size_t sb_http_format_meta(
     const char *location,
     const char *ctype,
     const char *etag,
-    const char *peers
+    const char *peers,
+    const char *session
 ) {
     size_t pos = 0u;
-    const char *keys[4] = { "location", "content-type", "etag", "peers" };
-    const char *vals[4] = { location, ctype, etag, peers };
-    for (int i = 0; i < 4; i++) {
+    const char *keys[5] = { "location", "content-type", "etag", "peers", "mcp-session-id" };
+    const char *vals[5] = { location, ctype, etag, peers, session };
+    for (int i = 0; i < 5; i++) {
         if (!vals[i] || !vals[i][0]) continue;
         if (i == 0 && strlen(vals[i]) > SB_HTTP_MAX_META_LOC) continue;
         int w = snprintf(out + pos, cap - pos, "%s=%s\n", keys[i], vals[i]);

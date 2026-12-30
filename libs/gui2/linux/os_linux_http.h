@@ -21,6 +21,10 @@
 #ifndef SWITCHBLADE_HTTP_RETAIN_METRICS
 #define SWITCHBLADE_HTTP_RETAIN_METRICS 16u
 #endif
+// Ignore ambient proxy variables, so loopback credentials never reach a proxy.
+#ifndef SWITCHBLADE_HTTP_NO_PROXY
+#define SWITCHBLADE_HTTP_NO_PROXY       32u
+#endif
 
 #define SB_HTTP_MAX_INFLIGHT      16
 #define SB_IMG_MAX_INFLIGHT       8u
@@ -40,7 +44,7 @@
 #define SB_HTTP_MAX_META_LOC      2048u
 #define SB_HTTP_VALID_FLAGS       ((uint64_t)(SWITCHBLADE_HTTP_NO_REDIRECT | SWITCHBLADE_HTTP_STREAM | \
                                    SWITCHBLADE_HTTP_STOP_HEAD | SWITCHBLADE_HTTP_PUBLIC_ONLY | \
-                                   SWITCHBLADE_HTTP_RETAIN_METRICS))
+                                   SWITCHBLADE_HTTP_RETAIN_METRICS | SWITCHBLADE_HTTP_NO_PROXY))
 #define SB_HTTP_Q_MAX_FRAMES      512u
 #define SB_HTTP_Q_ERR_SLACK       64u
 #define SB_HTTP_Q_ERR_SLACK_BYTES (SB_HTTP_Q_ERR_SLACK * 256u)
@@ -88,6 +92,7 @@ typedef struct {
     char      resp_location[SB_HTTP_MAX_URL + 1u];
     char      resp_ctype[256];
     char      resp_etag[256];
+    char      resp_session[257]; // Mcp-Session-Id
     char      peers[512];
     char      meta_buf[10240];
     uint8_t   hdr_buf[SB_HTTP_MAX_HDR_BYTES];
@@ -128,7 +133,8 @@ size_t sb_http_format_meta(
     const char *location,
     const char *ctype,
     const char *etag,
-    const char *peers
+    const char *peers,
+    const char *session
 );
 char  *sb_http_build_curl_cfg(const SbHttpJob *j, bool has_body, size_t *out_len);
 bool   sb_http_resolve_redirect(const char *base, const char *loc, char *out, size_t out_cap);

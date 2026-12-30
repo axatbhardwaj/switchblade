@@ -181,6 +181,12 @@ else
   skip_suite hotkeys_portal_linux_test "requires dbus-1 dev headers and dbus-run-session"
 fi
 
+run_suite http_loopback_linux_test \
+  tests/http_loopback_linux_test.c libs/gui2/linux/os_linux.c \
+  libs/gui2/linux/os_linux_http.c libs/gui2/linux/os_linux_http_curl.c \
+  libs/gui2/linux/os_linux_http_parse.c \
+  -lpthread
+
 run_suite image_linux_test \
   tests/image_linux_test.c libs/gui2/linux/image_linux.c \
   "${CAIRO_FLAGS[@]}" -lpthread -ldl -lm
@@ -214,6 +220,12 @@ run_suite media_scripts_linux_test \
   libs/gui2/linux/os_linux_scripts.c libs/gui2/linux/media_linux.c \
   libs/gui2/linux/os_linux_image.c libs/gui2/linux/os_linux_http_parse.c \
   "${CAIRO_FLAGS[@]}" -lpthread -lm
+
+run_suite oauth_loopback_linux_test \
+  tests/oauth_loopback_linux_test.c libs/gui2/linux/os_linux.c \
+  libs/gui2/linux/os_linux_apps.c libs/gui2/linux/os_linux_procs.c \
+  libs/gui2/linux/os_linux_loopback.c libs/gui2/linux/os_linux_updater_verify.c \
+  -lpthread
 
 run_suite os_linux_test -DSB_UPD_OPT_PREFIX='"/tmp/sb-opt-test/"' \
   tests/os_linux_test.c libs/gui2/linux/os_linux.c libs/gui2/linux/os_linux_clip.c \
