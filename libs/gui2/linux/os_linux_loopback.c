@@ -204,7 +204,7 @@ static bool loopback_accept(SbLoopback *lb) {
     }
 }
 
-static void loopback_read_client(LoopbackClient *c, const char *want_state, SbLoopbackResult *out) {
+static void loopback_read_client(const SbLoopback *lb, LoopbackClient *c, SbLoopbackResult *out) {
     ssize_t r = recv(c->fd, c->buf + c->len, LOOPBACK_HEAD - c->len, 0);
     if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
     if (r > 0) {
@@ -216,7 +216,13 @@ static void loopback_read_client(LoopbackClient *c, const char *want_state, SbLo
         int status = 400;
         if (complete && eol) {
             *eol = '\0';
-            status = loopback_handle(c->buf, want_state, out);
+            status = loopback_handle(c->buf, lb->state, out);
+        }
+        // Decide here, once the whole callback is in hand, so no delay on this thread can let a late one through.
+        if (status == 200 && os_lin_mono_ns() >= lb->deadline_ns) {
+            explicit_bzero(out, sizeof(*out));
+            out->status = SB_LOOPBACK_TIMEOUT;
+            status = 400;
         }
         loopback_respond(c->fd, status, out->status);
     }
@@ -246,9 +252,7 @@ static void *loopback_worker(void *arg) {
         if (pr <= 0) continue;
         cancelled = pfds[0].revents != 0;
         for (size_t i = 0u; i < LOOPBACK_CLIENTS && !cancelled && res.status == SB_LOOPBACK_PENDING; i++) {
-            // This thread may have been held up since the poll, so the deadline is checked again here.
-            if (os_lin_mono_ns() >= lb->deadline_ns) break;
-            if (pfds[2u + i].revents != 0) loopback_read_client(&lb->clients[i], lb->state, &res);
+            if (pfds[2u + i].revents != 0) loopback_read_client(lb, &lb->clients[i], &res);
         }
         if (!cancelled && res.status == SB_LOOPBACK_PENDING && pfds[1].revents != 0 && !loopback_accept(lb)) {
             res.status = SB_LOOPBACK_FAILED;
