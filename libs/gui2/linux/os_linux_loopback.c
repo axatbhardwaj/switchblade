@@ -169,3 +169,154 @@ static void loopback_respond(int fd, int status, SbLoopbackStatus outcome) {
     // A fresh socket always has room for this reply, so one non-blocking send is enough.
     if (n > 0) (void)!send(fd, resp, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
+
+// ---- Worker ----
+static void loopback_drop_client(LoopbackClient *c) {
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+    explicit_bzero(c->buf, sizeof(c->buf));
+    c->len = 0u;
+}
+
+// Take every waiting connection. When all slots are busy the oldest gives way, so idle browser
+// connections cannot hold up the callback. Returns false when the listener is broken.
+static bool loopback_accept(SbLoopback *lb) {
+    for (;;) {
+        int fd = accept4(lb->listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK;
+        }
+        LoopbackClient *c = &lb->clients[lb->next_client];
+        lb->next_client = (lb->next_client + 1u) % LOOPBACK_CLIENTS;
+        loopback_drop_client(c);
+        c->fd = fd;
+    }
+}
+
+static void loopback_read_client(LoopbackClient *c, const char *want_state, SbLoopbackResult *out) {
+    ssize_t r = recv(c->fd, c->buf + c->len, LOOPBACK_HEAD - c->len, 0);
+    if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (r > 0) {
+        c->len += (size_t)r;
+        c->buf[c->len] = '\0';
+        bool complete = memmem(c->buf, c->len, "\r\n\r\n", 4u) != NULL;
+        if (!complete && c->len < LOOPBACK_HEAD) return;
+        char *eol = strstr(c->buf, "\r\n");
+        int status = 400;
+        if (complete && eol) {
+            *eol = '\0';
+            status = loopback_handle(c->buf, want_state, out);
+        }
+        loopback_respond(c->fd, status, out->status);
+    }
+    loopback_drop_client(c);
+}
+
+static void *loopback_worker(void *arg) {
+    SbLoopback *lb = (SbLoopback *)arg;
+    SbLoopbackResult res = { 0 };
+    bool cancelled = false;
+    while (res.status == SB_LOOPBACK_PENDING && !cancelled) {
+        uint64_t now = os_lin_mono_ns();
+        if (now >= lb->deadline_ns) {
+            res.status = SB_LOOPBACK_TIMEOUT;
+            break;
+        }
+        uint64_t left_ms = (lb->deadline_ns - now + 999999uLL) / 1000000uLL;
+        struct pollfd pfds[2u + LOOPBACK_CLIENTS] = {
+            { .fd = lb->cancel_fd, .events = POLLIN },
+            { .fd = lb->listen_fd, .events = POLLIN },
+        };
+        for (size_t i = 0u; i < LOOPBACK_CLIENTS; i++) {
+            pfds[2u + i] = (struct pollfd){ .fd = lb->clients[i].fd, .events = POLLIN };
+        }
+        int pr = poll(pfds, 2u + LOOPBACK_CLIENTS, left_ms > INT_MAX ? INT_MAX : (int)left_ms);
+        if (pr < 0 && errno != EINTR) res.status = SB_LOOPBACK_FAILED;
+        if (pr <= 0) continue;
+        cancelled = pfds[0].revents != 0;
+        for (size_t i = 0u; i < LOOPBACK_CLIENTS && !cancelled && res.status == SB_LOOPBACK_PENDING; i++) {
+            if (pfds[2u + i].revents != 0) loopback_read_client(&lb->clients[i], lb->state, &res);
+        }
+        if (!cancelled && res.status == SB_LOOPBACK_PENDING && pfds[1].revents != 0 && !loopback_accept(lb)) {
+            res.status = SB_LOOPBACK_FAILED;
+        }
+    }
+    for (size_t i = 0u; i < LOOPBACK_CLIENTS; i++) loopback_drop_client(&lb->clients[i]);
+    close(lb->listen_fd);
+    if (!cancelled) {
+        pthread_mutex_lock(&lb->mu);
+        lb->result = res;
+        pthread_mutex_unlock(&lb->mu);
+        if (lb->notify) lb->notify(lb->notify_ctx);
+    }
+    explicit_bzero(&res, sizeof(res));
+    return NULL;
+}
+
+// ---- Lifecycle ----
+static int loopback_listen(uint16_t *port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    int on = 1;
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t sl = sizeof(sa);
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 ||
+        bind(fd, (struct sockaddr *)&sa, sl) != 0 || listen(fd, 16) != 0 ||
+        getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {
+        close(fd);
+        return -1;
+    }
+    *port = ntohs(sa.sin_port);
+    return fd;
+}
+
+SbLoopback *sb_loopback_start(uint32_t timeout_ms, void (*notify)(void *ctx), void *ctx) {
+    SbLoopback *lb = (SbLoopback *)calloc(1u, sizeof(*lb));
+    if (!lb) return NULL;
+    if (timeout_ms == 0u) timeout_ms = SB_LOOPBACK_DEF_TIMEOUT_MS;
+    lb->deadline_ns = os_lin_mono_ns() + (uint64_t)timeout_ms * 1000000uLL;
+    lb->notify = notify;
+    lb->notify_ctx = ctx;
+    for (size_t i = 0u; i < LOOPBACK_CLIENTS; i++) lb->clients[i].fd = -1;
+    lb->listen_fd = loopback_listen(&lb->port);
+    lb->cancel_fd = eventfd(0u, EFD_CLOEXEC | EFD_NONBLOCK);
+    bool ok = lb->listen_fd >= 0 && lb->cancel_fd >= 0 &&
+              loopback_random(lb->verifier, 32u) && loopback_random(lb->state, 24u);
+    if (ok) {
+        sb_loopback_challenge(lb->verifier, lb->challenge);
+        (void)pthread_mutex_init(&lb->mu, NULL);
+        ok = pthread_create(&lb->thread, NULL, loopback_worker, lb) == 0;
+    }
+    if (!ok) {
+        if (lb->listen_fd >= 0) close(lb->listen_fd);
+        if (lb->cancel_fd >= 0) close(lb->cancel_fd);
+        explicit_bzero(lb, sizeof(*lb));
+        free(lb);
+        return NULL;
+    }
+    return lb;
+}
+
+SbLoopbackParams sb_loopback_params(const SbLoopback *lb) {
+    return (SbLoopbackParams){
+        .port = lb->port, .state = lb->state, .challenge = lb->challenge, .verifier = lb->verifier,
+    };
+}
+
+SbLoopbackStatus sb_loopback_poll(SbLoopback *lb, SbLoopbackResult *out) {
+    pthread_mutex_lock(&lb->mu);
+    *out = lb->result;
+    pthread_mutex_unlock(&lb->mu);
+    return out->status;
+}
+
+void sb_loopback_close(SbLoopback *lb) {
+    if (!lb) return;
+    (void)eventfd_write(lb->cancel_fd, 1u);
+    pthread_join(lb->thread, NULL);
+    close(lb->cancel_fd);
+    pthread_mutex_destroy(&lb->mu);
+    explicit_bzero(lb, sizeof(*lb));
+    free(lb);
+}
