@@ -44,6 +44,19 @@ bool gui2_linux_find_desktop_icon(const char *p, char *o, uint64_t sz) {
 }
 void switchblade_http_shutdown(uint64_t host) { (void)host; }
 
+// Stand in for libc poll so a test can hold the worker back after its poll returns, as a busy machine would.
+static atomic_int g_stall_ms = 0;
+int poll(struct pollfd *fds, nfds_t n, int timeout_ms) {
+    struct timespec ts = { .tv_sec = timeout_ms / 1000, .tv_nsec = (long)(timeout_ms % 1000) * 1000000L };
+    int r = ppoll(fds, n, timeout_ms < 0 ? NULL : &ts, NULL);
+    int stall = atomic_load(&g_stall_ms);
+    if (r > 0 && n > 2u && stall > 0) { // Only the worker polls more than two descriptors.
+        struct timespec st = { .tv_sec = stall / 1000, .tv_nsec = (long)(stall % 1000) * 1000000L };
+        (void)nanosleep(&st, NULL);
+    }
+    return r;
+}
+
 static void on_done(void *ctx) { atomic_fetch_add((atomic_int *)ctx, 1); }
 
 static int count_entries(const char *dir) {
@@ -251,6 +264,49 @@ done:
     sb_loopback_close(lb);
 }
 
+// A slow request keeps its slot while other connections come and go.
+static void test_free_slots_are_used_first(void) {
+    SbLoopbackResult res;
+    int fd = -1;
+    SbLoopback *lb = sb_loopback_start(0u, NULL, NULL);
+    CHECK(lb != NULL);
+    SbLoopbackParams p = sb_loopback_params(lb);
+    fd = dial(INADDR_LOOPBACK, p.port);
+    CHECK(fd >= 0 && send(fd, "GET /callback?code=slow&state=", 30, MSG_NOSIGNAL) == 30);
+    for (int i = 0; i < 20; i++) CHECK(get(&p, "/favicon.ico") == 404);
+    char rest[64];
+    int n = snprintf(rest, sizeof(rest), "%s HTTP/1.1\r\n\r\n", p.state);
+    CHECK(send(fd, rest, (size_t)n, MSG_NOSIGNAL) == n);
+    CHECK(wait_done(lb, &res, 2000) == SB_LOOPBACK_CODE && strcmp(res.code, "slow") == 0);
+    printf("PASS test_free_slots_are_used_first\n");
+done:
+    if (fd >= 0) close(fd);
+    sb_loopback_close(lb);
+}
+
+// A callback handled after the deadline is refused, even when the worker was only running late.
+static void test_late_worker_keeps_deadline(void) {
+    SbLoopbackResult res;
+    int fd = -1;
+    SbLoopback *lb = sb_loopback_start(300u, NULL, NULL);
+    CHECK(lb != NULL);
+    SbLoopbackParams p = sb_loopback_params(lb);
+    fd = dial(INADDR_LOOPBACK, p.port);
+    CHECK(fd >= 0);
+    (void)poll(NULL, 0, 50); // Let the worker accept first.
+    atomic_store(&g_stall_ms, 500);
+    char req[128];
+    int n = snprintf(req, sizeof(req), "GET /callback?code=late&state=%s HTTP/1.1\r\n\r\n", p.state);
+    CHECK(send(fd, req, (size_t)n, MSG_NOSIGNAL) == n);
+    CHECK(wait_done(lb, &res, 3000) == SB_LOOPBACK_TIMEOUT);
+    CHECK(res.code[0] == '\0');
+    printf("PASS test_late_worker_keeps_deadline\n");
+done:
+    atomic_store(&g_stall_ms, 0);
+    if (fd >= 0) close(fd);
+    sb_loopback_close(lb);
+}
+
 static void test_deadline_and_cancel(void) {
     SbLoopbackResult res;
     int before = atomic_load(&g_notified), fd = -1;
@@ -376,6 +432,8 @@ int main(void) {
     test_rejects_then_accepts_once();
     test_access_denied();
     test_idle_and_split_connections();
+    test_free_slots_are_used_first();
+    test_late_worker_keeps_deadline();
     test_deadline_and_cancel();
     test_redact_url();
     test_nothing_secret_is_logged();
