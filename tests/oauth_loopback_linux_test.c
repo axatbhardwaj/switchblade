@@ -44,17 +44,27 @@ bool gui2_linux_find_desktop_icon(const char *p, char *o, uint64_t sz) {
 }
 void switchblade_http_shutdown(uint64_t host) { (void)host; }
 
-// Stand in for libc poll so a test can hold the worker back after its poll returns, as a busy machine would.
-static atomic_int g_stall_ms = 0;
+// Stand in for libc poll and recv so a test can hold the worker back, as a busy machine would. Only the
+// worker polls more than two descriptors or calls recv.
+static atomic_int g_stall_after_poll_ms = 0;
+static atomic_int g_stall_before_recv_ms = 0;
+
+static struct timespec ms_to_timespec(int ms) {
+    return (struct timespec){ .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000L };
+}
+
 int poll(struct pollfd *fds, nfds_t n, int timeout_ms) {
-    struct timespec ts = { .tv_sec = timeout_ms / 1000, .tv_nsec = (long)(timeout_ms % 1000) * 1000000L };
+    struct timespec ts = ms_to_timespec(timeout_ms);
     int r = ppoll(fds, n, timeout_ms < 0 ? NULL : &ts, NULL);
-    int stall = atomic_load(&g_stall_ms);
-    if (r > 0 && n > 2u && stall > 0) { // Only the worker polls more than two descriptors.
-        struct timespec st = { .tv_sec = stall / 1000, .tv_nsec = (long)(stall % 1000) * 1000000L };
-        (void)nanosleep(&st, NULL);
-    }
+    struct timespec stall = ms_to_timespec(atomic_load(&g_stall_after_poll_ms));
+    if (r > 0 && n > 2u) (void)nanosleep(&stall, NULL);
     return r;
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags) {
+    struct timespec stall = ms_to_timespec(atomic_load(&g_stall_before_recv_ms));
+    (void)nanosleep(&stall, NULL);
+    return recvfrom(fd, buf, len, flags, NULL, NULL);
 }
 
 static void on_done(void *ctx) { atomic_fetch_add((atomic_int *)ctx, 1); }
@@ -285,7 +295,7 @@ done:
 }
 
 // A callback handled after the deadline is refused, even when the worker was only running late.
-static void test_late_worker_keeps_deadline(void) {
+static void check_late_worker(atomic_int *stall_ms) {
     SbLoopbackResult res;
     int fd = -1;
     SbLoopback *lb = sb_loopback_start(300u, NULL, NULL);
@@ -294,17 +304,25 @@ static void test_late_worker_keeps_deadline(void) {
     fd = dial(INADDR_LOOPBACK, p.port);
     CHECK(fd >= 0);
     (void)poll(NULL, 0, 50); // Let the worker accept first.
-    atomic_store(&g_stall_ms, 500);
-    char req[128];
-    int n = snprintf(req, sizeof(req), "GET /callback?code=late&state=%s HTTP/1.1\r\n\r\n", p.state);
-    CHECK(send(fd, req, (size_t)n, MSG_NOSIGNAL) == n);
+    atomic_store(stall_ms, 600);
+    CHECK(send(fd, "GET /callback?code=late&state=", 30, MSG_NOSIGNAL) == 30);
+    (void)poll(NULL, 0, 350); // The rest arrives after the deadline, while the worker is held back.
+    char rest[64];
+    int n = snprintf(rest, sizeof(rest), "%s HTTP/1.1\r\n\r\n", p.state);
+    CHECK(send(fd, rest, (size_t)n, MSG_NOSIGNAL) == n);
     CHECK(wait_done(lb, &res, 3000) == SB_LOOPBACK_TIMEOUT);
     CHECK(res.code[0] == '\0');
-    printf("PASS test_late_worker_keeps_deadline\n");
 done:
-    atomic_store(&g_stall_ms, 0);
+    atomic_store(stall_ms, 0);
     if (fd >= 0) close(fd);
     sb_loopback_close(lb);
+}
+
+static void test_late_worker_keeps_deadline(void) {
+    int before = g_failures;
+    check_late_worker(&g_stall_after_poll_ms);
+    check_late_worker(&g_stall_before_recv_ms);
+    if (g_failures == before) printf("PASS test_late_worker_keeps_deadline\n");
 }
 
 static void test_deadline_and_cancel(void) {
