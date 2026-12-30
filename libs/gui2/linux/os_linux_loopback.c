@@ -11,9 +11,10 @@
 #define LOOPBACK_HEAD    8192u
 
 typedef struct {
-    int    fd;
-    size_t len;
-    char   buf[LOOPBACK_HEAD + 1u];
+    int      fd;
+    uint64_t seq; // accept order
+    size_t   len;
+    char     buf[LOOPBACK_HEAD + 1u];
 } LoopbackClient;
 
 struct SbLoopback {
@@ -30,7 +31,7 @@ struct SbLoopback {
     char             challenge[44];
     char             state[33];
     LoopbackClient   clients[LOOPBACK_CLIENTS]; // worker thread only
-    size_t           next_client;
+    uint64_t         next_seq;
 };
 
 // ---- PKCE values ----
@@ -187,9 +188,18 @@ static bool loopback_accept(SbLoopback *lb) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
             return errno == EAGAIN || errno == EWOULDBLOCK;
         }
-        LoopbackClient *c = &lb->clients[lb->next_client];
-        lb->next_client = (lb->next_client + 1u) % LOOPBACK_CLIENTS;
-        loopback_drop_client(c);
+        LoopbackClient *c = NULL;
+        for (size_t i = 0u; i < LOOPBACK_CLIENTS && !c; i++) {
+            if (lb->clients[i].fd < 0) c = &lb->clients[i];
+        }
+        if (!c) {
+            c = &lb->clients[0];
+            for (size_t i = 1u; i < LOOPBACK_CLIENTS; i++) {
+                if (lb->clients[i].seq < c->seq) c = &lb->clients[i];
+            }
+            loopback_drop_client(c);
+        }
+        c->seq = lb->next_seq++;
         c->fd = fd;
     }
 }
@@ -236,6 +246,8 @@ static void *loopback_worker(void *arg) {
         if (pr <= 0) continue;
         cancelled = pfds[0].revents != 0;
         for (size_t i = 0u; i < LOOPBACK_CLIENTS && !cancelled && res.status == SB_LOOPBACK_PENDING; i++) {
+            // This thread may have been held up since the poll, so the deadline is checked again here.
+            if (os_lin_mono_ns() >= lb->deadline_ns) break;
             if (pfds[2u + i].revents != 0) loopback_read_client(&lb->clients[i], lb->state, &res);
         }
         if (!cancelled && res.status == SB_LOOPBACK_PENDING && pfds[1].revents != 0 && !loopback_accept(lb)) {
@@ -287,6 +299,7 @@ SbLoopback *sb_loopback_start(uint32_t timeout_ms, void (*notify)(void *ctx), vo
         sb_loopback_challenge(lb->verifier, lb->challenge);
         (void)pthread_mutex_init(&lb->mu, NULL);
         ok = pthread_create(&lb->thread, NULL, loopback_worker, lb) == 0;
+        if (!ok) (void)pthread_mutex_destroy(&lb->mu);
     }
     if (!ok) {
         if (lb->listen_fd >= 0) close(lb->listen_fd);
