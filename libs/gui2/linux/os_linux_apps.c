@@ -256,6 +256,29 @@ static bool linux_spawn_detached_watched(const char *exact_path, char *const arg
 // instead of silently shortening them before passing to xdg-open / gio.
 #define OS_LIN_OPEN_URL_MAX_BYTES 4096u
 
+// Copy url for logging without its query, fragment, or anything after /threads/, because those carry
+// OAuth codes and private thread ids.
+void os_lin_redact_url(const char *url, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    if (!url) url = "";
+    size_t keep = strcspn(url, "?#");
+    bool cut = url[keep] != '\0';
+    if (cut) keep++;
+    const char *threads = strcasestr(url, "/threads/");
+    if (threads && (size_t)(threads - url) < keep) {
+        keep = (size_t)(threads - url) + strlen("/threads/");
+        cut = url[keep] != '\0';
+    }
+    (void)snprintf(out, cap, "%.*s%s", (int)keep, url, cut ? "[redacted]" : "");
+}
+
+static void linux_debug_log_url(const char *what, const char *url) {
+    if (!os_lin_debug_on()) return;
+    char safe[OS_LIN_OPEN_URL_MAX_BYTES + 16u];
+    os_lin_redact_url(url, safe, sizeof(safe));
+    fprintf(stderr, "[switchblade] %s%s\n", what, safe);
+}
+
 uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len) {
     if (!url || url_len == 0 || url_len >= OS_LIN_OPEN_URL_MAX_BYTES) return 0u;
     if (memchr(url, '\0', (size_t)url_len) != NULL) return 0u;
@@ -263,7 +286,7 @@ uint64_t switchblade_mac_open_url(const uint8_t *url, uint64_t url_len) {
     char u[OS_LIN_OPEN_URL_MAX_BYTES];
     memcpy(u, url, (size_t)url_len);
     u[url_len] = '\0';
-    if (os_lin_debug_on()) fprintf(stderr, "[switchblade] open_url: %s\n", u);
+    linux_debug_log_url("open_url: ", u);
     if (os_lin_has_cmd("xdg-open")) {
         char *argv[] = { (char *)"xdg-open", u, NULL };
         return linux_spawn_detached_watched(NULL, argv, NULL, 350) ? 1u : 0u;
@@ -365,9 +388,7 @@ uint64_t switchblade_mac_open_app_url(const uint8_t *path, uint64_t path_len) {
         return 0u;
     }
 
-    if (os_lin_debug_on()) {
-        fprintf(stderr, "[switchblade] open_app: path=%s\n", p);
-    }
+    linux_debug_log_url("open_app: path=", p); // p may be a URL here
     if (strstr(p, "://") == NULL) {
         struct stat st;
         if (stat(p, &st) != 0) return 0u;
