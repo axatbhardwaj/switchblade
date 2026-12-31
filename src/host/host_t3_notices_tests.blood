@@ -118,6 +118,9 @@ test "what to do fits the footer of every view and chat" {
                     st.live.t3.unseen = [msg.clone()]
                     app_t3_note_drawn(mut st, vs, 1_000_000_000)
                     assert st.overlay.feedback.drawn_ns == 1_000_000_000
+                    vs.card_open = true
+                    app_t3_note_drawn(mut st, vs, 2_000_000_000)
+                    assert st.overlay.feedback.drawn_ns == 0
                     if view_text_w(act, TYPE_UI, 1) > vt_rect(run.rect).w { narrow.push("$name: ${vt_rect(run.rect).w.to_u64()} of ${view_text_w(act, TYPE_UI, 1).to_u64()} for $act") }
                 }
             }
@@ -273,10 +276,58 @@ test "a lost chat without a link can be dismissed, also after a restart" {
                     app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
                     assert st.live.http.t3.rows.len() == left && st.visible && st.overlay.toast.contains("no link")
                 }
-                app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+                // It takes only that. What is being written stays, by either way to ask for it.
+                app_set_query_plain(mut st, "My draft")
+                st.chat.ctx = ContextAttachment { selected_text: "A clip", attached: true, from_clipboard: true }
+                if left == 2 { app_exec_chat_action(mut st, host, RowActionKind.ChatNewThread, now) } else { app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now) }
+                assert st.query == "My draft" && st.chat.ctx.selected_text == "A clip" && st.overlay.toast != "New thread"
+                app_chat_clear_composer(mut st)
             }
+            // With nothing left to dismiss it is a new thread again.
+            app_set_query_plain(mut st, "My draft")
+            app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+            assert st.query == "" && st.overlay.toast == "New thread"
             assert st.live.http.t3.rows.len() == 0 && !st.chat.server.has_earlier_run && t3t_bodies().len() == 0
             assert app_t3_disconnect_notice(st, T3RevokeEnd.Revoked, true) == ""
+        }
+    }
+}
+
+test "a draft never moves to the other backend when another launcher switched T3 Code off" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, NotifyOut } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_draft")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = resolve_store_home("/synthetic", tmp)
+            t3w_settings_on(home)
+            let first = t3w_open(home, true)
+            let second = t3w_open(home, false)
+            app_set_query_plain(mut second, "My draft")
+            second.chat.ctx = ContextAttachment { selected_text: "A clip", attached: true, from_clipboard: true }
+            app_run_system_action(mut first, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            t3w_tick(mut first, 0)
+            app_t3_shutdown(mut first, host)
+            // There was no sign-in to revoke. That message is not what this is about.
+            assert t3_write_file(home, T3_REVOKE_FILE, "")
+            // The takeover comes right before the key, in the same frame.
+            second.live.t3.claim_due_ns = 1
+            second.dirty = false
+            app_t3_wake(mut second, host, std.sys.Clock.now())
+            assert second.dirty && second.chat.backend == AiBackend.OpenCode
+            app_handle_key(mut second, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            assert second.chat.turns.len() == 0
+            assert second.chat.ctx.selected_text == ""
+            assert HttpSimControl.requests().len() == 0
+            t3w_tick(mut second, 0)
+            assert second.query == "" && second.live.t3.returned == "My draft" && second.overlay.toast.contains("kept")
+            // Back on, it is in the composer, once.
+            app_ai_set_t3(mut second, true)
+            app_ai_enter_chat(mut second)
+            assert second.query == "My draft" && second.live.t3.returned == ""
+            app_t3_shutdown(mut second, host)
         }
     }
 }
