@@ -1,0 +1,60 @@
+/// One launcher at a time owns T3 Code's private state. A second one on the same config folder would take the
+/// first one's runs for abandoned and stop them, and both would overwrite each other's files.
+namespace switchblade
+
+priv const T3_LOCK_FILE: str = "t3.lock"
+priv const T3_LOCK_MODE: u32 = 384
+/// How often a launcher that was refused looks whether the state is free now.
+priv const T3_CLAIM_RETRY_NS: u64 = 5_000_000_000
+priv const T3_MSG_LOCKED: str = "T3 Code is in use by another Switchblade. Quit that one, then press ↵ to try again."
+priv const T3_MSG_FOLDER: str = "Switchblade's config folder can't be made private, so T3 Code stays off. It has to be a real folder that you own."
+
+/// T3 Code left something behind that still needs looking after.
+priv fn t3_has_files(home: str) -> bool needs { std.sys.Fs } {
+    if t3_config_dir(home).len() == 0 { return false }
+    for name in [T3_GRANT_FILE, T3_REVOKE_FILE, T3_LEDGER_FILE] { if !(t3_read_file(home, name) is ConfigRead.Missing) { return true } }
+    false
+}
+
+/// The lock file stays in place, so every launcher locks the same one. The system drops the lock with the process.
+priv fn t3_lock_state(home: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(t3_file_path(home, T3_LOCK_FILE)), std.sys.OpenHow.ReadWriteCreateNoFollow, T3_LOCK_MODE)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+    fd
+}
+
+/// Another launcher holds the state, so nothing about it may be changed from here.
+priv fn app_t3_locked_out(st: LauncherState) -> bool { st.live.t3.refusal == T3_MSG_LOCKED }
+
+/// Become the owner: check the folder, take the lock, then load what is there. True when this launcher owns
+/// the state, now or already. Otherwise `refusal` says why, and nothing is read, written or asked.
+priv fn app_t3_claim(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    if st.live.t3.lock >= 0 { return true }
+    st.live.t3.claim_due_ns = now_ns + T3_CLAIM_RETRY_NS
+    if !t3_prepare_dir(st.home) {
+        st.live.t3.refusal = T3_MSG_FOLDER
+        return false
+    }
+    match try t3_lock_state(st.home) {
+        .Ok(fd) => {
+            st.live.t3.lock = std.os.into_raw(move fd)
+            st.live.t3.refusal = ""
+        }
+        .Err(_) => {
+            st.live.t3.refusal = T3_MSG_LOCKED
+            return false
+        }
+    }
+    app_t3_load(mut st, host, now_ns)
+    app_ai_sync_command(mut st)
+    app_ai_sync_server(mut st)
+    true
+}
+
+/// Let the next launcher take over.
+priv fn app_t3_disown(mut st: LauncherState) needs { std.sys.Fs } {
+    if st.live.t3.lock < 0 { return () }
+    std.sys.Fs.close_quiet(std.os.from_raw(st.live.t3.lock))
+    st.live.t3.lock = -1
+}
