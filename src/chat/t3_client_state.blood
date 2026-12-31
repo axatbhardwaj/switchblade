@@ -183,7 +183,10 @@ pub enum T3Effect {
     Send { wire_id: u64, spec: HttpSpec, body: str, guarded: bool },
     Cancel { wire_id: u64 },
     SaveLedger,
-    SaveGrant,
+    /// Write `fresh` in place of the stored sign-in. The launcher reports back with `t3_net_on_stored`.
+    StoreFresh,
+    /// The stored sign-in isn't needed any more.
+    DropGrant,
     SaveRevokes,
 }
 
@@ -213,6 +216,8 @@ pub struct T3AuthFlow {
 pub struct T3NetState {
     pub conn: T3Conn = T3Conn.Disconnected
     pub grant: T3Grant = T3Grant {}
+    /// A sign-in the server just issued. It counts only once it is stored.
+    pub fresh: Option<T3Grant> = .None
     pub session: T3Session = T3Session {}
     pub session_seq: u64 = 0
     /// When to set the session up again after its request couldn't leave.
