@@ -10,6 +10,7 @@ priv fn http_abi_codes() -> Vec<AbiCode> {
         AbiCode { name: "SWITCHBLADE_HTTP_STOP_HEAD", code: switchblade_host.HTTP_STOP_HEAD.to_i32() },
         AbiCode { name: "SWITCHBLADE_HTTP_PUBLIC_ONLY", code: switchblade_host.HTTP_PUBLIC_ONLY.to_i32() },
         AbiCode { name: "SWITCHBLADE_HTTP_RETAIN_METRICS", code: switchblade_host.HTTP_RETAIN_METRICS.to_i32() },
+        AbiCode { name: "SWITCHBLADE_HTTP_NO_PROXY", code: switchblade_host.HTTP_NO_PROXY.to_i32() },
     ]
 }
 
