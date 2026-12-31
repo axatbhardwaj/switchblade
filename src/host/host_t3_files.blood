@@ -48,14 +48,17 @@ priv fn app_t3_save_revokes(mut st: LauncherState) needs { Store } {
 /// A credential still has to be revoked and isn't in the queue on disk.
 priv fn app_t3_revoke_unsaved(st: LauncherState) -> bool { st.live.http.t3.revokes_dirty && st.live.http.t3.revokes.len() > 0 }
 
-/// Store the grant, or remove it once nothing else needs it: until a revoke is safely queued, the stored
-/// grant is the only copy that can still be revoked.
-priv fn app_t3_save_grant(mut st: LauncherState) needs { Store } {
-    let set = st.live.http.t3.grant.is_set()
-    if !app_t3_owns(st) || st.live.http.t3.grant_blocked || (!set && app_t3_revoke_unsaved(st)) { return () }
-    if !t3_write_file(st.live.t3.home, T3_GRANT_FILE, if set { t3_grant_encode(st.live.http.t3.grant) } else { "" }) {
-        st.live.http.t3.events.push(T3Event.Notice { msg: if set { "Couldn't save the T3 Code sign-in — it lasts until Switchblade quits" } else { "Couldn't remove the saved T3 Code sign-in" }, act: true })
-    }
+/// Put the new sign-in in place of the stored one. Not while that one's revoke isn't safely queued, because then
+/// its file is the only copy that can still be revoked.
+priv fn app_t3_store_fresh(st: LauncherState) -> bool needs { Store } {
+    let grant = st.live.http.t3.fresh ?? return false
+    app_t3_owns(st) && !st.live.http.t3.grant_blocked && !app_t3_revoke_unsaved(st) && t3_write_file(st.live.t3.home, T3_GRANT_FILE, t3_grant_encode(grant))
+}
+
+/// Remove the stored sign-in, under the same rule.
+priv fn app_t3_drop_grant(mut st: LauncherState) needs { Store } {
+    if !app_t3_owns(st) || st.live.http.t3.grant_blocked || app_t3_revoke_unsaved(st) { return () }
+    if !t3_write_file(st.live.t3.home, T3_GRANT_FILE, "") { st.live.http.t3.events.push(T3Event.Notice { msg: "Couldn't remove the saved T3 Code sign-in", act: true }) }
 }
 
 /// Why a new sign-in would overwrite something that still matters, or "" when it can start.
