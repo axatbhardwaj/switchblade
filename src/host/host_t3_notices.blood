@@ -24,7 +24,7 @@ priv fn app_t3_unseen_up(st: LauncherState) -> Option<u64> {
 /// A frame was drawn. Not every view has a footer, so only a frame that has the message in it counts.
 priv fn app_t3_note_drawn(mut st: LauncherState, vs: LauncherViewState, now_ns: u64) {
     if app_t3_unseen_up(st) is .None { return () }
-    let there = vs.panel_h > PANEL_H - 0.5 && std.text.contains(bytes_into_str(vs.text), st.overlay.toast)
+    let there = !vs.card_open && vs.panel_h > PANEL_H - 0.5 && std.text.contains(bytes_into_str(vs.text), st.overlay.toast)
     if !there { st.overlay.feedback.drawn_ns = 0 } else if st.overlay.feedback.drawn_ns == 0 {
         st.overlay.feedback.drawn_ns = now_ns
         st.overlay.toast_until_ns = now_ns + T3_SHOW_NS
