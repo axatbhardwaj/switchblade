@@ -97,8 +97,9 @@ test "a thread the user already works in is let go, never settled" {
     let _ = t3_net_detach(mut s, T3T_SID, false, t3t_at(10))
     let (list, _) = t3t_call(t3t_lose(mut s, launch, 20), "t3_thread_list")
     let (find, _) = t3t_call(t3t_answer(mut s, list, "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}", 30), "t3_thread_read")
-    let next = t3t_sends(t3t_answer(mut s, find, "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"running\"},{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"completed\"}]}", 40))
-    assert next.len() == 0 && s.detached.len() == 0 && s.rows.len() == 0
+    let both = "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"running\"},{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"completed\"}]}"
+    let (look, _) = t3t_call(t3t_answer(mut s, find, both, 40), "t3_thread_read")
+    assert t3t_sends(t3t_answer(mut s, look, both, 50)).len() == 0 && s.detached.len() == 0 && s.rows.len() == 0
 }
 
 test "a disconnect after an outage still stops the run before it revokes" {
@@ -159,4 +160,91 @@ test "a launch nobody can find is looked up once, then left for five minutes" {
         for (w, body) in t3t_sends(t3_net_tick(mut s, t3t_at(ms))) { if body.contains("t3_thread_list") { open.push(w); lookups = lookups + 1 } }
     }
     assert lookups == 4 && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.PendingLaunch
+}
+
+test "a failed model refresh leaves a question in flight alone" {
+    let s = t3t_ready()
+    t3t_answered(mut s)
+    let (send, _) = t3t_call(t3t_ask(mut s, "And then?", 60), "t3_thread_send")
+    let probe: Vec<T3Effect> = []
+    t3_refresh_catalog(mut s, "", mut probe)
+    let (list, _) = t3t_call(probe, "orchestrator_capabilities")
+    assert !t3_net_on_http(mut s, list, t3t_http(503, "{}", ""), t3t_at(70)).any(|e: T3Effect| -> bool { e is T3Effect.Cancel { .. } })
+    let _ = t3t_call(t3t_answer(mut s, send, "{\"threadId\":\"thread-a\",\"runId\":\"run-2\",\"delivery\":\"started\"}", 80), "t3_thread_wait")
+    assert s.conn == T3Conn.Ready && s.ops[0].phase == T3Phase.Running
+}
+
+test "a question whose answer was lost stays known as uncertain, with its link when there is one" {
+    for step in ["launch", "running", "follow-up"] {
+        let s = t3t_ready()
+        if step == "launch" { let _ = t3t_ask(mut s, "Why?", 0) } else { let _ = t3t_running(mut s) }
+        if step == "follow-up" {
+            s = t3t_ready()
+            t3t_answered(mut s)
+            let _ = t3t_ask(mut s, "And then?", 60)
+        }
+        let probe: Vec<T3Effect> = []
+        t3_refresh_catalog(mut s, "", mut probe)
+        let _ = t3_net_on_http(mut s, t3t_sends(probe)[0].0, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(100))
+        assert t3t_is_uncertain(s) && t3_net_link(s, T3T_SID) == (if step == "launch" { "" } else { T3T_LINK })
+    }
+}
+
+/// Stop following `thread-a` and answer until the last request, whose body is returned.
+priv fn t3o_file_away(mut s: T3NetState, runs: str) -> str {
+    let open = t3t_sends(t3_net_detach(mut s, T3T_SID, false, t3t_at(100)))
+    let last = ""
+    let ms: u64 = 101
+    while open.len() == 1 && ms < 110 {
+        last = open[0].1.clone()
+        let payload = if last.contains("\"settle\"") { "{}" } else if last.contains("t3_thread_interrupt") { t3t_status("run-1", "completed") } else { "{\"recentRuns\":[$runs]}" }
+        open = t3t_sends(t3t_answer(mut s, open[0].0, payload, ms))
+        ms = ms + 1
+    }
+    last
+}
+
+test "a thread is filed away only while every run on it is ours" {
+    let one = "{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"completed\"}"
+    let desktop = "{\"runId\":\"run-7\",\"ordinal\":2,\"status\":\"completed\"}"
+    let alone = t3t_ready()
+    t3t_answered(mut alone)
+    assert t3o_file_away(mut alone, one).contains("\"settle\"") && alone.rows.len() == 0
+    let shared = t3t_ready()
+    t3t_answered(mut shared)
+    assert !t3o_file_away(mut shared, "$desktop,$one").contains("\"settle\"") && shared.rows.len() == 0 && shared.detached.len() == 0
+    // The same holds after a restart, from the thread list alone.
+    for (runs, filed) in [(one.clone(), true), ("$desktop,$one", false)] {
+        let before = t3t_ready()
+        t3t_answered(mut before)
+        let next = t3t_ready()
+        next.rows = t3_ledger_decode(t3_ledger_encode(before.rows)) ?? []
+        assert next.rows.len() == 1
+        next.sweep_due_ns = 1
+        let open = t3t_sends(t3_net_tick(mut next, t3t_at(200)))
+        let settled = false
+        let ms: u64 = 201
+        while open.len() == 1 && ms < 210 {
+            let b = open[0].1.clone()
+            if b.contains("\"settle\"") { settled = true }
+            open = t3t_sends(t3t_answer(mut next, open[0].0, if b.contains("\"settle\"") { "{}" } else if b.contains("t3_thread_interrupt") { t3t_status("run-1", "completed") } else { "{\"recentRuns\":[$runs]}" }, ms))
+            ms = ms + 1
+        }
+        assert settled == filed && next.rows.len() == 0
+    }
+}
+
+test "a cut-off message whose rest is always empty ends with an error" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let wait = t3t_running(mut s)
+    let open = t3t_sends(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40))
+    let steps: u64 = 0
+    while open.len() == 1 && steps < 20 {
+        steps = steps + 1
+        let text = if steps == 1 { "Start" } else { "" }
+        open = t3t_sends(t3t_answer(mut s, open[0].0, "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"$text\",\"textTruncated\":true,\"nextTextOffset\":${steps * 5}}]}", 40 + steps))
+    }
+    let _ = t3t_apply(mut s, mut chat, 80)
+    assert steps == 2 && chat.phase == ChatPhase.Failed && t3_net_end(s, T3T_SID) == .Some(T3End.Unread)
 }
