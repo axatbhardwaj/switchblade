@@ -310,6 +310,8 @@ pub struct ChatState {
     pub ask_started_ns: u64 = 0
     pub ttft_ms: u32 = 0
     pub error_msg: str = ""
+    /// What Return does about the error, or "" for the usual retry.
+    pub error_hint: str = ""
     pub gap_detected: bool = false
     pub copied_fence_idx: Option<u32> = Option<u32>.None
     pub pending_perm_id: str = ""
@@ -465,6 +467,7 @@ priv fn chat_arm_turn_wait(mut st: ChatState, now_ns: u64) {
     st.last_activity_ns = now_ns
     st.ttft_ms = 0
     st.error_msg = ""
+    st.error_hint = ""
     st.gap_detected = false
     st.tools = []
     st.auto_scroll = true
