@@ -577,6 +577,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
         st.dirty = true
     }
     if st.mode is ViewMode.Windows && !st.live.win_layout.saved.loaded { app_win_layouts_ensure_loaded(mut st) }
+    app_t3_wake(mut st, host, latest_t)
     for i: u64 in 0..n {
         let ev = ev_buf[i]
         // Only scripted renders use synthetic event time. Daemon requests and timer
