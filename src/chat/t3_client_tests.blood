@@ -204,7 +204,7 @@ test "a stale connection is checked before a question leaves" {
     let off = t3t_ready()
     let (dead, _) = t3t_call(t3t_ask(mut off, "Why?", 20_000), "orchestrator_capabilities")
     assert t3t_sends(t3_net_on_http(mut off, dead, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(20_010))).len() == 0
-    assert off.conn == T3Conn.Offline && off.rows.len() == 0 && off.ops.len() == 0
+    assert off.conn == T3Conn.Offline && off.rows.len() == 0 && t3_net_fate(off, T3T_SID) == .Some(T3Fate.NotRun)
 }
 
 test "an approval or a question pauses the budget, shows once, and clears when answered in T3 Code" {
@@ -353,7 +353,7 @@ test "a saved model is searched for even when the list is already being refreshe
     assert t3t_sends(t3t_ask(mut s, "Why?", 0)).len() == 0 && t3t_sends(t3_net_tick(mut s, t3t_at(16))).len() == 0
     let (search, body) = t3t_call(t3t_answer(mut s, list, T3T_CAPS, 20), "orchestrator_capabilities")
     assert body.contains("example-rare")
-    assert t3t_sends(t3t_refuse(mut s, search, "orchestration_error", 30)).len() == 0 && s.ops.len() == 0
+    assert t3t_sends(t3t_refuse(mut s, search, "orchestration_error", 30)).len() == 0 && t3_net_fate(s, T3T_SID) == .Some(T3Fate.NotRun)
     let again = t3t_call(t3t_ask(mut s, "Why?", 40), "orchestrator_capabilities").1
     assert again.contains("example-rare")
 }
