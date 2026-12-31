@@ -34,6 +34,17 @@ priv fn t3s_chat(mut st: LauncherState, kind: str, now: u64) {
     }
 }
 
+/// Every Ask AI row on screen names whoever will answer.
+priv fn t3s_check_labels(st: LauncherState, mut bad: Vec<str>) {
+    let named: u64 = 0
+    for r in st.rows {
+        if !(r.kind is DisplayRowKind.Command) || !(r.title == "Ask AI" || r.ask_prompt.len() > 0) { continue }
+        named = named + 1
+        if r.subtitle.contains("T3 Code") != (app_ai_next_backend(st) is AiBackend.T3Code) { bad.push("Root says \"${r.subtitle}\" for a chat on the other backend") }
+    }
+    if named == 0 { bad.push("Root doesn't offer Ask AI") }
+}
+
 priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> needs { AppServices, HttpSimControl, T3OAuthSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     HttpSimControl.reset()
     T3OAuthSimControl.set_callback(T3Callback.Pending)
@@ -59,8 +70,15 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
     }
     let st = t3w_open(home, false)
     st.catalog.cmds = builtin_commands_for(Platform.Linux)
+    OverrideStore.set_fallback_keys(mut st.overrides, ["cmd:chat"])
     t3s_chat(mut st, if starts_on { kind } else if kind == "blank" { "blank" } else { "OpenCode" }, now)
     if aside { app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now) }
+    // Root is open with an answer to offer. Nothing rebuilds its list while the switch happens.
+    if !aside {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_set_query_plain(mut st, if kind == "failed" || kind == "OpenCode" { "how do magnets work" } else { "ask ai" })
+        app_refresh_results(mut st, mut vs, host)
+    }
     let path = host_config_path(home, "overrides.tsv")
     match route {
         "connect" => app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, now)
@@ -95,6 +113,11 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
     let on = app_t3_on(st)
     let want_on = route == "connect" || route == "taken over on" || route == "taken over unreadable" || route == "folder replaced"
     if on != want_on { bad.push("T3 Code is ${if on { "on" } else { "off" }}") }
+    if !aside {
+        t3s_check_labels(st, mut bad)
+        app_set_query_plain(mut st, "")
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+    }
     // The set-aside chat comes back when the result is dismissed.
     if aside { app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed) }
     app_ai_enter_chat(mut st)
@@ -109,12 +132,7 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
     app_enter_mode(mut st, mut vs, host, ViewMode.Root)
     app_set_query_plain(mut st, "ask ai")
     app_refresh_results(mut st, mut vs, host)
-    let named = false
-    for r in st.rows { if r.title == "Ask AI" && r.kind is DisplayRowKind.Command {
-        named = true
-        if r.subtitle.contains("T3 Code") != (app_ai_next_backend(st) is AiBackend.T3Code) { bad.push("Root says \"${r.subtitle}\" for a chat on the other backend") }
-    } }
-    if !named { bad.push("Root doesn't list Ask AI") }
+    t3s_check_labels(st, mut bad)
     app_set_query_plain(mut st, "")
     app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
     // Text that never went out is kept for T3 Code, once, and never goes to the other backend.
@@ -138,6 +156,36 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
     }
     app_t3_shutdown(mut st, host)
     bad
+}
+
+test "Root names the next backend even when a chat ends while Root is open" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for q in ["ask ai", "how do magnets work"] {
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Root)
+                st.catalog.cmds = builtin_commands_for(Platform.Linux)
+                OverrideStore.set_fallback_keys(mut st.overrides, ["cmd:chat"])
+                // An OpenCode conversation from before T3 Code was connected.
+                st.chat = ChatState.new(1)
+                let _ = ChatState.begin_turn(mut st.chat, "Why?", now)
+                st.chat.session_created = true
+                st.chat.phase = ChatPhase.Complete
+                app_set_query_plain(mut st, q)
+                app_refresh_results(mut st, mut vs, host)
+                let bad: Vec<str> = []
+                t3s_check_labels(st, mut bad)
+                assert app_ai_next_backend(st) is AiBackend.OpenCode && bad.len() == 0
+                // It is let go after five minutes, and the next question goes to T3 Code.
+                app_chat_check_idle_reset(mut st, host, now + T3H_IDLE_NS)
+                app_t3_tick(mut st, host, now + T3H_IDLE_NS)
+                t3s_check_labels(st, mut bad)
+                assert app_ai_next_backend(st) is AiBackend.T3Code && bad.len() == 0
+            }
+        }
+    }
 }
 
 test "however T3 Code goes on or off, every chat can go on from where it is" {
