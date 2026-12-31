@@ -15,6 +15,7 @@ priv fn t3s_cell(home: str, card: T3Card, aside: bool, act: T3Act, world: T3Worl
     let x = T3Table { s: T3NetState {} }
     let st = t3t_launcher(ViewMode.Chat)
     st.home = home.clone()
+    st.live.t3.home = st.home.clone()
     for name in T3H_FILES { assert t3_write_file(home, name, if name == T3_GRANT_FILE { t3_grant_encode(st.live.http.t3.grant) } else { "" }) }
     save_override_store(home, st.overrides)
     let _ = t3h_begin(mut st, mut vs, host, mut x, card, aside, act, world, now, mut bad) ?? return []
@@ -54,7 +55,7 @@ priv fn t3s_cell(home: str, card: T3Card, aside: bool, act: T3Act, world: T3Worl
     let listed = rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain && t3_link_ok(r.link) })
     // New Thread on an uncertain chat forgets its thread on purpose.
     let forgotten = card is T3Card.Uncertain && act is T3Act.New
-    if asked > 0 && !forgotten && x.started && !x.over && !x.stopped && !handed && !told && !listed && ready { bad.push("a run was left going and nothing knows it") }
+    if asked > 0 && !forgotten && x.started && !x.over && !x.stopped && !x.gone && !handed && !told && !listed && ready { bad.push("a run was left going and nothing knows it") }
     // A launch the server never heard of is looked for until five minutes have passed.
     if ready && rows.any(|r: T3Row| -> bool { !(r.kind is T3RowKind.Uncertain) && !(r.kind is T3RowKind.PendingLaunch && x.mine == 0) }) { bad.push("a thread is never filed away") }
     // What the file says is what the next one starts from.
