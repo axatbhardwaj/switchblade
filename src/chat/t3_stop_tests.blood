@@ -257,7 +257,7 @@ test "disconnect stops its own run, revokes, then forgets the credential" {
     assert revoke.len() == 1 && revoke[0].1 == "token=synthetic-token&client_id=synthetic-client" && s.grant.is_set()
     let _ = t3_net_on_http(mut s, revoke[0].0, t3t_http(200, "{}", ""), t3t_at(1_030))
     assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.revokes.len() == 0 && s.rows.len() == 0
-    assert s.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { revoked } && revoked })
+    assert s.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { end } && end == T3RevokeEnd.Revoked })
 }
 
 test "an offline disconnect queues the revoke and the next connect sends it first" {
@@ -268,7 +268,7 @@ test "an offline disconnect queues the revoke and the next connect sends it firs
     assert revoke.len() == 1
     let effs = t3_net_on_http(mut s, revoke[0].0, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(10))
     assert effs.any(|e: T3Effect| -> bool { e is T3Effect.SaveRevokes }) && s.revokes.len() == 1 && s.revokes[0].access_token == "synthetic-token"
-    assert !s.grant.is_set() && s.rows.len() == 1 && s.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { revoked } && !revoked })
+    assert !s.grant.is_set() && s.rows.len() == 1 && s.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { end } && end == T3RevokeEnd.Queued })
     let next = t3t_sends(t3_net_connect(mut s, t3t_flow(), "00112233445566778899aabbccddeeff"))
     assert next.len() == 2 && next[0].1.contains("token=synthetic-token") && next[1].1.contains("redirect_uris")
     let _ = t3_net_on_http(mut s, next[0].0, t3t_http(200, "", ""), t3t_at(20))
@@ -302,4 +302,109 @@ test "a wrong issuer, a refusal and a timeout end the sign-in where it started" 
         t3t_signing_in(mut again, "00112233445566778899aabbccddeeff")
         assert t3_net_callback(mut again, cb).len() == 0 && again.conn == T3Conn.AuthRequired && again.grant.grant_id == T3T_GRANT_ID
     }
+}
+
+test "a thread handed to the user is out of reach of a recovery already under way" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    let _ = t3_net_on_http(mut s, wait, t3t_http(401, "{}", ""), t3t_at(40))
+    // Reconnected: the sweep picks the same thread up under another local id.
+    s.conn = T3Conn.Ready
+    s.session = T3Session { ready: true, id: "session-2", protocol: T3_PROTOCOL }
+    s.sweep_due_ns = 1
+    let (intr, _) = t3t_call(t3_net_tick(mut s, t3t_at(50)), "t3_thread_interrupt")
+    assert s.detached.len() == 1 && t3_net_link(s, T3T_SID) == T3T_LINK
+    let effs = t3_net_release(mut s, T3T_SID)
+    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == intr })
+    assert s.detached.len() == 0 && s.rows.len() == 0
+    assert t3t_sends(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 60)).len() == 0
+    assert t3t_sends(t3_net_tick(mut s, t3t_at(400_000))).len() == 0
+}
+
+test "only a healthy empty lookup prunes an old launch" {
+    for bad in ["http", "lost", "failure", "shape"] {
+        let s = t3t_ready()
+        s.rows = [t3t_row(T3RowKind.PendingLaunch, T3T_GRANT_ID, "old", 900)]
+        s.sweep_due_ns = 1
+        let sends = t3t_sends(t3_net_tick(mut s, t3t_at(10)))
+        let ms: u64 = 20
+        while sends.len() > 0 && ms < 60_000 {
+            let wire = sends[0].0
+            // One bad answer among clean misses is enough to keep the row.
+            if ms == 20 {
+                match bad {
+                    "http" => { let _ = t3_net_on_http(mut s, wire, t3t_http(500, "", ""), t3t_at(ms)) }
+                    "lost" => { let _ = t3t_lose(mut s, wire, ms) }
+                    "failure" => { let _ = t3t_refuse(mut s, wire, "orchestration_error", ms) }
+                    _ => { let _ = t3t_answer(mut s, wire, "{\"rows\":[]}", ms) }
+                }
+            } else { let _ = t3t_answer(mut s, wire, "{\"threads\":[]}", ms) }
+            ms = ms + 3_100
+            sends = t3t_sends(t3_net_tick(mut s, t3t_at(ms)))
+        }
+        assert s.detached.len() == 0 && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.PendingLaunch
+    }
+}
+
+test "disconnect always finishes, without a credential or with one refused halfway" {
+    let bare = T3NetState { conn: T3Conn.AuthRequired }
+    assert t3t_sends(t3_net_disconnect(mut bare, t3t_at(0))).len() == 0
+    assert bare.conn == T3Conn.Disconnected && bare.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { .. } })
+    let s = t3t_ready()
+    let _ = t3t_running(mut s)
+    let (intr, _) = t3t_call(t3_net_disconnect(mut s, t3t_at(1_000)), "t3_thread_interrupt")
+    let revoke = t3t_sends(t3_net_on_http(mut s, intr, t3t_http(401, "{}", ""), t3t_at(1_010)))
+    assert revoke.len() == 1 && revoke[0].1.starts_with("token=")
+    let _ = t3_net_on_http(mut s, revoke[0].0, t3t_http(200, "", ""), t3t_at(1_020))
+    assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.rows.len() == 1
+}
+
+/// Answer every request with a dropped connection until nothing more is sent.
+priv fn t3t_unplug(mut s: T3NetState, move first: Vec<(u64, str)>, from_ms: u64) {
+    let open = first
+    let ms = from_ms
+    while ms < from_ms + 60_000 {
+        for (w, _) in open { let _ = t3_net_on_http(mut s, w, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(ms)) }
+        ms = ms + 3_100
+        open = t3t_sends(t3_net_tick(mut s, t3t_at(ms)))
+    }
+}
+
+test "a server that stops mid-run goes offline and its run is cleaned up when it returns" {
+    for stopping in [false, true] {
+        let s = t3t_ready()
+        let wire = if stopping { t3t_interrupting(mut s) } else { t3t_running(mut s) }
+        t3t_unplug(mut s, [(wire, "")], 1_000)
+        assert s.conn == T3Conn.Offline && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Active && s.rows[0].run_id == "run-1"
+        // Back again: a check brings it online and the sweep stops that exact run.
+        s.session = T3Session { ready: true, id: "session-2", protocol: T3_PROTOCOL }
+        let probe: Vec<T3Effect> = []
+        t3_refresh_catalog(mut s, "", mut probe)
+        let (wire2, _) = t3t_call(probe, "orchestrator_capabilities")
+        let _ = t3t_answer(mut s, wire2, T3T_CAPS, 100_000)
+        assert t3t_call(t3_net_tick(mut s, t3t_at(100_010)), "t3_thread_interrupt").1.contains("\"runId\":\"run-1\"")
+    }
+}
+
+test "starting sign-in again drops the first one's replies" {
+    let s = T3NetState { conn: T3Conn.AuthRequired }
+    let first = t3t_sends(t3_net_connect(mut s, t3t_flow(), T3T_GRANT_ID))
+    let effs = t3_net_connect(mut s, T3OAuthFlow { port: 40999, state: "state-2", challenge: "challenge-2", verifier: "verifier-2" }, "00112233445566778899aabbccddeeff")
+    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == first[0].0 })
+    let _ = t3_net_on_http(mut s, first[0].0, t3t_http(201, "{\"client_id\":\"client-1\"}", ""), t3t_at(10))
+    assert !s.events.any(|e: T3Event| -> bool { e is T3Event.OpenBrowser { .. } })
+    let second = t3t_sends(effs)
+    let _ = t3_net_on_http(mut s, second[0].0, t3t_http(201, "{\"client_id\":\"client-2\"}", ""), t3t_at(20))
+    assert s.events.any(|e: T3Event| -> bool { e is T3Event.OpenBrowser { url } && url.contains("client-2") && url.contains("40999") })
+    // It is still a reconnect, so giving up asks to reconnect.
+    let _ = t3_net_callback(mut s, T3Callback.TimedOut)
+    assert s.conn == T3Conn.AuthRequired
+}
+
+test "New Thread after the server dropped doesn't forget a run that may still be going" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    t3t_unplug(mut s, [(wait, "")], 1_000)
+    let _ = t3_net_detach(mut s, T3T_SID, true, t3t_at(90_000))
+    assert s.ops.len() == 0 && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Active && s.rows[0].run_id == "run-1"
 }
