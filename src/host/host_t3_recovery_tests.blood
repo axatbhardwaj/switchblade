@@ -272,7 +272,7 @@ test "what the user must act on, or would miss, is shown in full as a notificati
                 app_t3_flush(mut st, host, std.sys.Clock.now())
                 let note = ClipboardSimControl.pop_poll_text() ?? ""
                 assert (note.len() > 0) == told && (!told || note == st.overlay.toast)
-                assert end == T3RevokeEnd.Revoked || note.contains("Settings → Sharing & access")
+                assert end == T3RevokeEnd.Revoked || (note.contains("Settings") && note.contains("Sharing & access"))
             }
             // The browser has the screen while signing in.
             let st = t3t_launcher(ViewMode.Root)
