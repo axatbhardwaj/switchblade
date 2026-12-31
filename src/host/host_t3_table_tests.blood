@@ -209,13 +209,9 @@ priv fn t3h_do(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandl
     true
 }
 
-priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, world: T3World) -> Vec<str> needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    HttpSimControl.reset()
-    let bad: Vec<str> = []
-    let host = HostHandle { raw: 0 }
-    let vs = LauncherViewState.new()
-    let now = std.sys.Clock.now()
-    let x = T3Table { s: T3NetState {} }
+/// Bring a conversation to `card`, then do `act` in `world`. How often the first question had been asked by then,
+/// or none when the action doesn't apply.
+priv fn t3h_begin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mut x: T3Table, card: T3Card, aside: bool, act: T3Act, world: T3World, now: u64, mut bad: Vec<str>) -> Option<u64> needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     x.empty = card is T3Card.Empty
     // --- the conversation, through real keys and replies
     let steps: u64 = match card {
@@ -251,8 +247,7 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
     if aside { app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now) }
     // --- the action
     let first = t3h_asked("Why?")
-    let draft = act is T3Act.Handoff || act is T3Act.HandoffFails || act is T3Act.Draft
-    if draft { st.query = "Draft text" }
+    if act is T3Act.Handoff || act is T3Act.HandoffFails || act is T3Act.Draft { st.query = "Draft text" }
     let after = if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else { now }
     let applies = match world {
         T3World.Healthy => t3h_do(mut st, mut vs, host, mut x, card, aside, act, now, mut bad)
@@ -274,7 +269,20 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
             ok
         }
     }
-    if !applies { return [] }
+    if applies { .Some(first) } else { .None }
+}
+
+priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, world: T3World) -> Vec<str> needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    HttpSimControl.reset()
+    let bad: Vec<str> = []
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let now = std.sys.Clock.now()
+    let x = T3Table { s: T3NetState {} }
+    let follow = card is T3Card.Held || card is T3Card.WaitingSend || card is T3Card.NotSent
+    let draft = act is T3Act.Handoff || act is T3Act.HandoffFails || act is T3Act.Draft
+    let after = if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else { now }
+    let first = t3h_begin(mut st, mut vs, host, mut x, card, aside, act, world, now, mut bad) ?? return []
     app_t3_tick(mut st, host, after)
     if act is T3Act.Handoff && !aside && !st.visible {
         // Come back later through Root, the way anyone would.
