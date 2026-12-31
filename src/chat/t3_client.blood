@@ -150,6 +150,7 @@ priv fn t3_drop_contact(mut s: T3NetState, code: u64, msg: str, mut out: Vec<T3E
         }
     }
     s.session = T3Session {}
+    s.session_retry_ns = 0
     s.last_ok_ns = 0
     let ops = std.mem.take(mut s.ops)
     for op in move ops {
@@ -202,7 +203,7 @@ priv fn t3_net_on_http(mut s: T3NetState, wire_id: u64, ev: HttpEvent, now: T3Cl
                 t3_mark_ok(mut s, now)
                 t3_flush_queued(mut s, mut out)
                 if !s.catalog.loaded { t3_refresh_catalog(mut s, "", mut out) }
-            } else if ev.status == 401 { t3_auth_lost(mut s, mut out) } else { t3_went_offline(mut s, mut out) }
+            } else if ev.meta == "not_sent" { t3_retry_session(mut s, now) } else if ev.status == 401 { t3_auth_lost(mut s, mut out) } else { t3_went_offline(mut s, mut out) }
         }
         _ => t3_on_mcp_reply(mut s, wire, ev, now, mut out)
     }
@@ -214,6 +215,10 @@ priv fn t3_net_on_http(mut s: T3NetState, wire_id: u64, ev: HttpEvent, now: T3Cl
 priv fn t3_on_mcp_reply(mut s: T3NetState, move wire: T3Wire, ev: HttpEvent, now: T3Clock, mut out: Vec<T3Effect>) {
     let reply = t3_decode(ev, wire.id)
     match reply {
+        T3Reply.NotSent => {
+            t3_on_not_sent(mut s, wire, now, mut out)
+            return ()
+        }
         T3Reply.Unauthorized => {
             t3_auth_lost(mut s, mut out)
             return ()
@@ -272,6 +277,30 @@ priv fn t3_on_mcp_reply(mut s: T3NetState, move wire: T3Wire, ev: HttpEvent, now
     }
 }
 
+priv const T3_MSG_BUSY: str = "Switchblade is busy with other requests, so nothing was sent. Press ↵ to try again."
+
+priv fn t3_retry_session(mut s: T3NetState, now: T3Clock) {
+    s.session = T3Session {}
+    s.session_retry_ns = now.ns + 500 * OC_NS_PER_MS
+}
+
+/// Every request slot was taken. Whatever is going on goes on: only what never left is affected, and what has
+/// to be sent sooner or later is tried again without counting as a failed try.
+priv fn t3_on_not_sent(mut s: T3NetState, wire: T3Wire, now: T3Clock, mut out: Vec<T3Effect>) {
+    match wire.kind {
+        T3WireKind.Init => t3_retry_session(mut s, now)
+        T3WireKind.Catalog | T3WireKind.Search => t3_fail_unsent(mut s, T3_MSG_BUSY)
+        T3WireKind.Unsettle => ()
+        _ => if t3_take(mut s, wire.sid, wire.op_gen) is .Some((op, detached)) {
+            op.wire = 0
+            if wire.kind is T3WireKind.Launch || wire.kind is T3WireKind.Send {
+                t3_step(mut s, mut op, wire.kind, T3Reply.Failure { code: "not_sent", msg: T3_MSG_BUSY }, detached, now, mut out)
+            } else { op.retry_at_ns = now.ns + 500 * OC_NS_PER_MS }
+            t3_put(mut s, op, detached)
+        }
+    }
+}
+
 /// Fail conversations still waiting for the model list.
 priv fn t3_fail_unsent(mut s: T3NetState, msg: str) {
     let sids: Vec<str> = []
@@ -290,6 +319,10 @@ priv fn t3_net_tick(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
     if (s.conn is T3Conn.Ready || s.conn is T3Conn.Offline) && !s.grant.is_live(now.s) { t3_auth_lost(mut s, mut out) }
     if s.sweep_due_ns > 0 && now.ns >= s.sweep_due_ns && s.conn is T3Conn.Ready { t3_sweep(mut s, mut out) }
+    if s.session_retry_ns > 0 && now.ns >= s.session_retry_ns {
+        s.session_retry_ns = 0
+        if !s.session.ready && s.wires.any(|w: T3Wire| -> bool { !w.sent }) { t3_ensure_session(mut s, mut out) }
+    }
     t3_drive_all(mut s, now, mut out)
     t3_continue_disconnect(mut s, now, mut out)
     out
@@ -300,6 +333,7 @@ priv fn t3_net_tick(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
 priv fn t3_net_next_wait_ms(s: T3NetState, now_ns: u64) -> u64 {
     let due: u64 = if s.conn is T3Conn.Disconnecting { s.disconnect_ns + T3_DISCONNECT_BUDGET_NS } else if s.conn is T3Conn.Ready { s.sweep_due_ns } else { 0 }
     let wait = if due > 0 { occ_due_ms(due, now_ns) } else { OC_NO_WAIT_MS }
+    if s.session_retry_ns > 0 { wait = std.num.min(wait, occ_due_ms(s.session_retry_ns, now_ns)) }
     for i in 0..s.ops.len() { wait = std.num.min(wait, t3_op_wait_ms(s.ops[i], now_ns)) }
     for i in 0..s.detached.len() { wait = std.num.min(wait, t3_op_wait_ms(s.detached[i].op, now_ns)) }
     wait
