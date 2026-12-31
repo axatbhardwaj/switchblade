@@ -307,6 +307,17 @@ test "an offline disconnect queues the revoke and the next connect sends it firs
     assert s.revokes.len() == 0
 }
 
+/// What the browser brought back, with the exchange safely on record.
+priv fn t3t_callback(mut s: T3NetState, cb: T3Callback) -> Vec<T3Effect> {
+    let effs = t3_net_callback(mut s, cb)
+    if effs.any(|e: T3Effect| -> bool { e is T3Effect.Exchange }) {
+        assert s.unanswered && t3t_sends(effs).len() == 0
+        let more = t3_net_exchange(mut s, true)
+        effs.append_move(move more)
+    }
+    effs
+}
+
 /// Sign in up to the browser; returns the register request's wire already answered.
 priv fn t3t_signing_in(mut s: T3NetState, grant_id: str) {
     let reg = t3t_sends(t3_net_connect(mut s, t3t_flow(), grant_id))
@@ -317,7 +328,7 @@ priv fn t3t_signing_in(mut s: T3NetState, grant_id: str) {
 test "sign-in ends connected under a new grant, and an older grant's launch stays uncertain" {
     let s = T3NetState { nonce: "nonce", rows: [t3t_row(T3RowKind.PendingLaunch, T3T_GRANT_ID, "old", 9_000)] }
     t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
-    let token = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "http://127.0.0.1:3773" }))
+    let token = t3t_sends(t3t_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "http://127.0.0.1:3773" }))
     assert token.len() == 1 && token[0].1.contains("code=synthetic-code") && !t3_awaits_callback(s)
     let effs = t3_net_on_http(mut s, token[0].0, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-new\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", ""), t3t_at(20))
     // It counts once it is stored, and not before.
@@ -331,11 +342,11 @@ test "a wrong issuer, a refusal and a timeout end the sign-in where it started" 
     for cb in [T3Callback.Code { code: "c", iss: "http://127.0.0.1:9999" }, T3Callback.Denied { error: "access_denied" }, T3Callback.TimedOut, T3Callback.Failed] {
         let first = T3NetState {}
         t3t_signing_in(mut first, T3T_GRANT_ID)
-        assert t3_net_callback(mut first, cb).len() == 0 && first.conn == T3Conn.Disconnected && first.auth is .None
+        assert t3t_callback(mut first, cb).len() == 0 && first.conn == T3Conn.Disconnected && first.auth is .None
         let again = t3t_ready()
         again.conn = T3Conn.AuthRequired
         t3t_signing_in(mut again, "00112233445566778899aabbccddeeff")
-        assert t3_net_callback(mut again, cb).len() == 0 && again.conn == T3Conn.AuthRequired && again.grant.grant_id == T3T_GRANT_ID
+        assert t3t_callback(mut again, cb).len() == 0 && again.conn == T3Conn.AuthRequired && again.grant.grant_id == T3T_GRANT_ID
     }
 }
 
@@ -432,7 +443,7 @@ test "starting sign-in again drops the first one's replies" {
     let _ = t3_net_on_http(mut s, second[0].0, t3t_http(201, "{\"client_id\":\"client-2\"}", ""), t3t_at(20))
     assert s.events.any(|e: T3Event| -> bool { e is T3Event.OpenBrowser { url } && url.contains("client-2") && url.contains("40999") })
     // It is still a reconnect, so giving up asks to reconnect.
-    let _ = t3_net_callback(mut s, T3Callback.TimedOut)
+    let _ = t3t_callback(mut s, T3Callback.TimedOut)
     assert s.conn == T3Conn.AuthRequired
 }
 
@@ -449,7 +460,7 @@ test "a sign-in still finishing can't undo a disconnect" {
         let s = if grant { t3t_ready() } else { T3NetState {} }
         s.conn = T3Conn.AuthRequired
         t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
-        let token = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))
+        let token = t3t_sends(t3t_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))
         assert token.len() == 1
         let effs = t3_net_disconnect(mut s, t3t_at(20))
         // The exchange isn't cut off: whatever it issues still has to be revoked.
