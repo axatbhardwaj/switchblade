@@ -150,7 +150,7 @@ test "a stop the time limit starts shows Stopping, open or set aside" {
     }
 }
 
-test "a question asked while T3 Code disconnects stays where it was typed" {
+test "a question asked while T3 Code disconnects stays where it was typed, and is kept once it is off" {
     provide { std.sys.Host, AppTest } {
         provide { HttpSimStore, Http.Sim } {
             let host = HostHandle { raw: 0 }
@@ -166,7 +166,8 @@ test "a question asked while T3 Code disconnects stays where it was typed" {
                 assert st.query.contains("new question") && st.overlay.toast.contains("disconnecting") && st.chat.turns.len() == 0
                 app_t3_tick(mut st, host, now)
                 t3t_raw_reply(mut st, mut vs, host, "token=synthetic-token", 200, "")
-                assert !st.overrides.t3_enabled && st.query.contains("new question")
+                // A draft in a T3 Code chat doesn't move on to the other backend. One in Root was for nobody yet.
+                assert !st.overrides.t3_enabled && (if route == "chat" { st.live.t3.returned == "new question" && st.query == "" } else { st.query.contains("new question") && st.live.t3.returned == "" })
             } }
         }
     }
