@@ -66,6 +66,7 @@ priv fn app_ai_sync_server(mut st: LauncherState) {
     }
     st.chat.server = t3_server_status(st.live.http.t3)
     st.chat.server.unusable = app_t3_unusable(st)
+    st.chat.server.needs_restart = st.live.t3.replaced
     st.chat.configured_model = st.overrides.t3_model.clone()
     if st.chat.picker.open {
         // A fresh list can reorder the rows. The highlighted model stays the highlighted one.
@@ -93,6 +94,7 @@ priv fn t3_server_status(s: T3NetState) -> OcServerStatus {
         models: s.catalog.picker_models(),
         omitted_models: s.catalog.omitted,
         has_earlier_run: t3_uncertain_row(s.rows) is .Some,
+        earlier_run_link: t3_uncertain_row(s.rows) is .Some(r) && t3_link_ok(r.link),
     }
 }
 
@@ -161,6 +163,13 @@ priv fn app_ai_reset_t3_chats(mut st: LauncherState) {
 
 /// The first Return on a T3 Code chat that can't answer yet: reconnect, or look for the server again.
 priv fn app_ai_t3_setup_action(mut st: LauncherState, now_ns: u64) -> bool {
+    if st.chat.server.unusable.len() > 0 {
+        // The next tick tries to take over. Signing in stays a decision of its own.
+        if st.live.t3.replaced { return true }
+        st.live.t3.claim_due_ns = 0
+        app_set_toast(mut st, "Trying T3 Code again…", now_ns)
+        return true
+    }
     match st.chat.server.conn {
         OcConnState.AuthRequired => { app_t3_connect(mut st, now_ns); true }
         OcConnState.OfflineInstalled | OcConnState.OfflineMissing | OcConnState.NoModels => {
