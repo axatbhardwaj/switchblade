@@ -47,8 +47,7 @@ priv fn t3t_launcher(mode: ViewMode) -> LauncherState needs { std.sys.Clock } {
     st.visible = true
     st.overrides.t3_enabled = true
     st.live.http.t3 = t3t_ready()
-    st.live.t3.owned = true
-    st.overrides.t3_owner = true
+    st.live.t3.home = st.home.clone()
     st.live.http.t3.last_ok_ns = std.sys.Clock.now()
     st.live.http.t3.grant.expires_at_s = 4_000_000_000
     app_t3_set_anchor(mut st, std.sys.Clock.now())
@@ -519,7 +518,7 @@ test "a damaged thread list blocks new questions instead of being overwritten" {
             assert t3t_bodies().len() == 0 && st.chat.phase == ChatPhase.Failed && st.chat.error_msg.contains("t3_threads.tsv")
             // An unwritable one stops the launch too.
             let bad = t3t_launcher(ViewMode.Chat)
-            bad.home = ""
+            bad.live.t3.home = STORE_DIR_PREFIX
             app_chat_submit(mut bad, host, "Why?", std.sys.Clock.now())
             app_t3_tick(mut bad, host, std.sys.Clock.now())
             assert t3t_bodies().len() == 0 && bad.chat.phase == ChatPhase.Failed && bad.live.http.t3.rows.len() == 0
