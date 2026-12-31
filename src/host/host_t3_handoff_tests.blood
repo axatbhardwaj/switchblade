@@ -1,0 +1,56 @@
+/// Handing a T3 Code thread to the user, step by step: what is on disk at each moment. Synthetic data only.
+namespace switchblade
+
+/// Records the order of private writes and browser launches in the simulated clipboard's queue.
+priv layer StoreSpy: Store needs { ClipboardSimControl } {
+    fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; true }
+    fn read_private(path: str) -> str { let _ = path; "" }
+    fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
+    fn write_private(path: str, text: str) -> bool { if path.ends_with(T3_LEDGER_FILE) { ClipboardSimControl.push_poll_text(text) }; true }
+    fn unlink(path: str) { if path.ends_with(T3_LEDGER_FILE) { ClipboardSimControl.push_poll_text("<gone>") } }
+}
+
+priv layer ShellSpy: Shell needs { ClipboardSimControl } {
+    fn open_url(url: str) -> bool { let _ = url; ClipboardSimControl.push_poll_text("<open>"); false }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args; false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments; let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; open_dialog_decode_target(0) }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool {
+        let _ = host; let _ = req_id; let _ = data; let _ = max_w; let _ = max_h; let _ = dest_path; false
+    }
+}
+
+test "a thread stays on the list until the user really has it, and never as one to stop" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim, StoreSpy, ShellSpy } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for copied in [true, false] {
+                HttpSimControl.reset()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                while ClipboardSimControl.pop_poll_text() is .Some { () }
+                if copied { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) } else { provide { Clipboard.None } { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) } }
+                // Before anything opens, the list already says: look, but don't touch.
+                let before = t3_ledger_decode(ClipboardSimControl.pop_poll_text() ?? "") ?? []
+                assert before.len() == 1 && before[0].kind == T3RowKind.Uncertain && before[0].link == T3T_LINK && before[0].thread_id == "thread-a"
+                assert ClipboardSimControl.pop_poll_text() == .Some("<open>")
+                let after = ClipboardSimControl.pop_poll_text() ?? ""
+                if copied { assert after == "<gone>" && st.live.http.t3.rows.len() == 0 } else {
+                    assert t3_ledger_decode(after) is .Some(rows) && rows.len() == 1 && rows[0].kind == T3RowKind.Active
+                    assert st.live.http.t3.ops.len() == 1 && st.chat.turns.len() == 1
+                }
+            }
+        }
+    }
+}
