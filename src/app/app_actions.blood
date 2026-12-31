@@ -377,8 +377,7 @@ priv fn app_enter_mode(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ViewMode.AppIcon => ()
         ViewMode.Onboarding => app_onboarding_enter(mut st)
         ViewMode.Chat => {
-            app_ai_claim_chat(mut st)
-            if st.chat.backend is AiBackend.T3Code { app_ai_sync_server(mut st) } else { st.chat.configured_model = st.overrides.ai_model.clone() }
+            app_ai_enter_chat(mut st)
             st.chat.picker = OcModelPicker {}
             st.chat.file_picker = ChatFilePicker {}
             if st.chat.backend is AiBackend.T3Code { st.live.t3.probe = st.is_live() } else if st.is_live() { st.live.http.oc_pending_probe = true }
