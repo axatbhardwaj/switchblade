@@ -294,6 +294,7 @@ test "leaving a live conversation any way detaches it, and the new one is untouc
                 let turns = st.chat.turns.len()
                 t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
                 t3t_reply(mut st, mut vs, host, "t3_thread_interrupt", "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}")
+                t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"recentRuns\":[{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"interrupted\"}]}")
                 t3t_reply(mut st, mut vs, host, "t3_thread_organize", "{\"threadId\":\"thread-a\"}")
                 assert st.live.http.t3.detached.len() == 0 && st.live.http.t3.rows.len() == 0 && st.chat.turns.len() == turns && !st.chat.stopping
             }
