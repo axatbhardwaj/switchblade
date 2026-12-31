@@ -319,6 +319,7 @@ priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
                 _ => t3t_http(200, "not json", "")
             }
             t3x_answer(mut x, w.id, ev)
+            if input is T3In.Deleted && !(w.kind is T3WireKind.Unsettle) && x.s.ops.any(|o: T3Op| -> bool { o.thread_id == "thread-a" }) { x.bad.push("a deleted thread is still offered") }
         }
     }
     true
