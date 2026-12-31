@@ -1,0 +1,262 @@
+/// The T3 Code client end to end over synthetic wire replies: launch, follow-up, approval, paged answers,
+/// run-scoped stops and lost replies.
+namespace switchblade
+
+priv const T3T_LINK: str = "https://app.t3.codes/threads/example-env/example-thread"
+priv const T3T_SID: str = "ses_switchblade_t3_1"
+priv const T3T_ACK: str = "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"link\":\"https://app.t3.codes/threads/example-env/example-thread\"}"
+
+priv fn t3t_at(ms: u64) -> T3Clock { T3Clock { ns: 1_000_000_000_000 + ms * 1_000_000, s: 1_800_000_000 + (ms / 1000).to_i64() } }
+
+/// Connected, with a live session and catalog.
+priv fn t3t_ready() -> T3NetState {
+    T3NetState {
+        conn: T3Conn.Ready, grant: t3t_grant(), session: T3Session { ready: true, id: "session-1", protocol: T3_PROTOCOL },
+        catalog: t3t_catalog(), nonce: "nonce", last_ok_ns: t3t_at(0).ns, next_seq: 2,
+    }
+}
+
+/// Every request in `effs` as `(wire id, body)`.
+priv fn t3t_sends(effs: Vec<T3Effect>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for e in effs { if e is T3Effect.Send { wire_id, body, .. } { out.push((wire_id, body.clone())) } }
+    out
+}
+
+/// The single request `effs` must hold, checked to call `tool`.
+priv fn t3t_call(effs: Vec<T3Effect>, tool: str) -> (u64, str) {
+    let sends = t3t_sends(effs)
+    assert sends.len() == 1
+    assert sends[0].1.contains("\"name\":\"$tool\"")
+    (sends[0].0, sends[0].1.clone())
+}
+
+priv fn t3t_answer(mut s: T3NetState, wire: u64, payload: str, ms: u64) -> Vec<T3Effect> { t3_net_on_http(mut s, wire, t3t_result(wire, payload), t3t_at(ms)) }
+
+priv fn t3t_refuse(mut s: T3NetState, wire: u64, code: str, ms: u64) -> Vec<T3Effect> {
+    t3t_answer(mut s, wire, "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"$code\",\"message\":\"synthetic\"}", ms)
+}
+
+priv fn t3t_lose(mut s: T3NetState, wire: u64, ms: u64) -> Vec<T3Effect> {
+    t3_net_on_http(mut s, wire, HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }, t3t_at(ms))
+}
+
+priv fn t3t_ask(mut s: T3NetState, prompt: str, ms: u64) -> Vec<T3Effect> {
+    let (ok, effs) = t3_net_ask(mut s, T3Ask { sid: T3T_SID, title: "Synthetic question", prompt: prompt.clone() }, t3t_at(ms))
+    assert ok
+    effs
+}
+
+/// Launch and confirm; returns the wire of the first wait.
+priv fn t3t_running(mut s: T3NetState) -> u64 {
+    let (launch, _) = t3t_call(t3t_ask(mut s, "Why?", 0), "t3_thread_launch")
+    let (wait, _) = t3t_call(t3t_answer(mut s, launch, T3T_ACK, 30), "t3_thread_wait")
+    wait
+}
+
+/// Launch, finish and read a one-line answer, leaving the thread idle.
+priv fn t3t_answered(mut s: T3NetState) {
+    let wait = t3t_running(mut s)
+    let (read, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
+    let _ = t3t_answer(mut s, read, "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"ok\"}],\"earlierPosition\":null}", 50)
+    assert s.ops[0].phase == T3Phase.Idle
+}
+
+priv fn t3t_status(run: str, status: str) -> str { "{\"threadId\":\"thread-a\",\"runId\":\"$run\",\"status\":\"$status\",\"timedOut\":false}" }
+priv const T3T_SLICE: str = "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"running\",\"timedOut\":true}"
+
+/// Apply every queued chat event to `chat`, the way the launcher does, and return the others.
+priv fn t3t_apply(mut s: T3NetState, mut chat: ChatState, ms: u64) -> Vec<T3Event> {
+    let rest: Vec<T3Event> = []
+    let evs = std.mem.take(mut s.events)
+    for ev in move evs {
+        if ev is T3Event.Chat { sid, event } {
+            assert sid == T3T_SID
+            let _ = ChatState.apply_batch(mut chat, [event.clone()], t3t_at(ms).ns)
+        } else { rest.push(ev) }
+    }
+    rest
+}
+
+priv fn t3t_chat() -> ChatState {
+    let chat = ChatState { backend: AiBackend.T3Code, run_sid: T3T_SID }
+    let _ = ChatState.begin_turn(mut chat, "Why?", t3t_at(0).ns)
+    chat
+}
+
+priv fn t3t_stop(mut s: T3NetState, ms: u64) -> Vec<T3Effect> { t3_net_stop(mut s, T3T_SID, t3t_at(ms)) }
+
+priv fn t3t_has_stopped(s: T3NetState) -> bool { s.events.any(|e: T3Event| -> bool { e is T3Event.Stopped { .. } }) }
+priv fn t3t_is_uncertain(s: T3NetState) -> bool { s.ops.len() == 1 && s.ops[0].phase == T3Phase.Uncertain && s.events.any(|e: T3Event| -> bool { e is T3Event.Uncertain { .. } }) }
+
+test "a launch is on the ledger before it leaves, isolated, supervised and hinted once" {
+    let s = t3t_ready()
+    let effs = t3t_ask(mut s, "Why?", 0)
+    assert effs.len() == 2 && effs[0] is T3Effect.SaveLedger && effs[1] is T3Effect.Send { guarded, .. } && guarded
+    let (_, body) = t3t_call(effs, "t3_thread_launch")
+    for part in ["\"scratch\":true", "\"runtimeMode\":\"approval-required\"", "\"interactionMode\":\"default\"", "\"clientRequestId\":\"sb-nonce-1\"", "\"instanceId\":\"claudeAgent\"", "\"effort\":\"low\"", "\"title\":\"Synthetic question\"", "Launcher note"] { assert body.contains(part) }
+    assert s.rows.len() == 1 && s.rows[0].kind == T3RowKind.PendingLaunch && s.rows[0].request_id == "sb-nonce-1" && s.rows[0].grant_id == T3T_GRANT_ID
+}
+
+test "the launch answer opens the session at once, before any text" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let _ = t3t_running(mut s)
+    assert !chat.session_created
+    let rest = t3t_apply(mut s, mut chat, 30)
+    assert chat.session_created && ChatState.is_live(chat) && t3_net_link(s, T3T_SID) == T3T_LINK
+    assert rest.any(|e: T3Event| -> bool { e is T3Event.Acked { sid, model } && sid == T3T_SID && model == "claudeAgent/claude-haiku-5-5#low" })
+    assert s.rows[0].kind == T3RowKind.Active && s.rows[0].run_id == "run-1" && s.rows[0].link == T3T_LINK
+}
+
+test "a long answer is read backward past a false hasMore and stitched from cut-off items" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let wait = t3t_running(mut s)
+    let (p1, b1) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
+    assert b1.contains("\"maxCharsPerItem\":20000") && b1.contains("\"limit\":50") && b1.contains("\"view\":\"messages\"")
+    let (p2, b2) = t3t_call(t3t_answer(mut s, p1, "{\"hasMore\":false,\"earlierPosition\":6,\"items\":[{\"itemId\":\"item-3\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":8,\"text\":\"Third\"}]}", 41), "t3_thread_read")
+    assert b2.contains("\"beforePosition\":6")
+    let (c1, cut1) = t3t_call(t3t_answer(mut s, p2, "{\"hasMore\":true,\"earlierPosition\":1,\"items\":[{\"itemId\":\"item-0\",\"type\":\"user_message\",\"runId\":\"run-0\",\"position\":1,\"text\":\"old\"},{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":3,\"text\":\"First\"},{\"itemId\":\"item-2\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":5,\"text\":\"Sec\",\"textTruncated\":true,\"nextTextOffset\":3},{\"itemId\":\"item-3\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":8,\"text\":\"Third\"}]}", 42), "t3_thread_read")
+    assert cut1.contains("\"itemId\":\"item-2\"") && cut1.contains("\"textOffset\":3") && cut1.contains("\"maxCharsPerItem\":20000")
+    let (c2, cut2) = t3t_call(t3t_answer(mut s, c1, "{\"items\":[{\"itemId\":\"item-2\",\"text\":\"on\",\"textTruncated\":true,\"nextTextOffset\":5}]}", 43), "t3_thread_read")
+    assert cut2.contains("\"textOffset\":5")
+    assert t3t_sends(t3t_answer(mut s, c2, "{\"items\":[{\"itemId\":\"item-2\",\"text\":\"d\"}]}", 44)).len() == 0
+    let _ = t3t_apply(mut s, mut chat, 44)
+    assert ChatState.last_assistant_text(chat) == "First\n\nSecond\n\nThird" && chat.phase == ChatPhase.Complete
+    assert s.ops[0].phase == T3Phase.Idle
+}
+
+test "a page or offset that makes no progress ends with an error, never a silent cut" {
+    for stuck in ["{\"earlierPosition\":9,\"items\":[]}", "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":3,\"text\":\"\",\"textTruncated\":true,\"nextTextOffset\":0}]}"] {
+        let s = t3t_ready()
+        let chat = t3t_chat()
+        let wait = t3t_running(mut s)
+        let (p1, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
+        let next = t3t_sends(t3t_answer(mut s, p1, stuck, 41))
+        if next.len() == 1 { assert t3t_sends(t3t_answer(mut s, next[0].0, stuck, 42)).len() == 0 }
+        let _ = t3t_apply(mut s, mut chat, 42)
+        assert chat.phase == ChatPhase.Failed && chat.error_msg.contains("full answer")
+    }
+}
+
+test "a follow-up queues on the same thread, word for word" {
+    let s = t3t_ready()
+    t3t_answered(mut s)
+    let effs = t3t_ask(mut s, "And then?", 60)
+    assert effs[0] is T3Effect.SaveLedger && s.rows[0].kind == T3RowKind.PendingSend && s.rows[0].prev_run_id == "run-1"
+    let (send, body) = t3t_call(effs, "t3_thread_send")
+    assert body.contains("\"mode\":\"queue\"") && body.contains("\"freshContext\":false") && body.contains("\"message\":\"And then?\"") && body.contains("\"clientRequestId\":\"sb-nonce-2\"") && body.contains("\"threadId\":\"thread-a\"")
+    let (_, wait) = t3t_call(t3t_answer(mut s, send, "{\"threadId\":\"thread-a\",\"runId\":\"run-2\",\"delivery\":\"queued\",\"status\":\"queued\"}", 70), "t3_thread_wait")
+    assert wait.contains("\"runId\":\"run-2\"") && s.rows[0].kind == T3RowKind.Active && s.rows[0].run_id == "run-2"
+}
+
+test "a follow-up that lands in someone else's turn is never owned or stopped" {
+    for ack in [
+        "{\"threadId\":\"thread-a\",\"runId\":\"run-9\",\"delivery\":\"steered\"}", "{\"threadId\":\"thread-a\",\"runId\":\"run-9\",\"delivery\":\"restarted\"}",
+        "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"delivery\":\"started\"}", "{\"threadId\":\"thread-b\",\"runId\":\"run-2\",\"delivery\":\"started\"}",
+    ] {
+        let s = t3t_ready()
+        t3t_answered(mut s)
+        let (send, _) = t3t_call(t3t_ask(mut s, "And then?", 60), "t3_thread_send")
+        assert t3t_sends(t3t_answer(mut s, send, ack, 70)).len() == 0
+        assert t3t_is_uncertain(s) && s.rows[0].kind == T3RowKind.Uncertain
+        assert t3t_sends(t3t_stop(mut s, 80)).len() == 0
+    }
+}
+
+test "a lost follow-up answer stays uncertain: no resend, no lookup, no interrupt" {
+    let s = t3t_ready()
+    t3t_answered(mut s)
+    let (send, _) = t3t_call(t3t_ask(mut s, "And then?", 60), "t3_thread_send")
+    assert t3t_sends(t3t_lose(mut s, send, 70)).len() == 0
+    assert t3t_is_uncertain(s) && t3_net_link(s, T3T_SID) == T3T_LINK
+    // A lost session refuses the send before it runs, but the client still won't repeat it by itself.
+    let s2 = t3t_ready()
+    t3t_answered(mut s2)
+    let (send2, _) = t3t_call(t3t_ask(mut s2, "And then?", 60), "t3_thread_send")
+    let after = t3_net_on_http(mut s2, send2, t3t_http(404, "", ""), t3t_at(70))
+    assert !t3t_sends(after).any(|c: (u64, str)| -> bool { c.1.contains("t3_thread_send") }) && t3t_is_uncertain(s2)
+    // Esc before the answer waits briefly for it, then gives up without an interrupt.
+    let s3 = t3t_ready()
+    t3t_answered(mut s3)
+    let _ = t3t_ask(mut s3, "And then?", 60)
+    assert t3t_sends(t3t_stop(mut s3, 100)).len() == 0
+    assert t3t_sends(t3_net_tick(mut s3, t3t_at(5_200))).len() == 0 && t3t_is_uncertain(s3)
+}
+
+test "a lost session is set up again and only the read repeats" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    let init = t3t_sends(t3_net_on_http(mut s, wait, t3t_http(404, "", ""), t3t_at(40)))
+    assert init.len() == 1 && init[0].1.contains("\"method\":\"initialize\"")
+    let ready = t3t_sends(t3_net_on_http(mut s, init[0].0, t3t_http(200, "{\"jsonrpc\":\"2.0\",\"id\":${init[0].0},\"result\":{\"protocolVersion\":\"2025-06-18\"}}", "mcp-session-id=session-2\n"), t3t_at(41)))
+    assert ready.len() == 1 && ready[0].1.contains("notifications/initialized") && s.session.id == "session-2" && !s.session.ready
+    let (again, body) = t3t_call(t3_net_on_http(mut s, ready[0].0, t3t_http(202, "", ""), t3t_at(42)), "t3_thread_wait")
+    assert again == wait && body.contains("\"runId\":\"run-1\"") && s.ops[0].phase == T3Phase.Running
+}
+
+test "a stale connection is checked before a question leaves" {
+    let s = t3t_ready()
+    let (probe, _) = t3t_call(t3t_ask(mut s, "Why?", 20_000), "orchestrator_capabilities")
+    assert s.rows.len() == 0
+    let _ = t3t_call(t3t_answer(mut s, probe, T3T_CAPS, 20_010), "t3_thread_launch")
+    let off = t3t_ready()
+    let (dead, _) = t3t_call(t3t_ask(mut off, "Why?", 20_000), "orchestrator_capabilities")
+    assert t3t_sends(t3_net_on_http(mut off, dead, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(20_010))).len() == 0
+    assert off.conn == T3Conn.Offline && off.rows.len() == 0 && off.ops.len() == 0
+}
+
+test "an approval or a question pauses the budget, shows once, and clears when answered in T3 Code" {
+    for (kind, pill) in [("approval_request", T3_PILL_APPROVAL), ("user_input_request", T3_PILL_INPUT)] {
+        let s = t3t_ready()
+        let chat = t3t_chat()
+        ChatState.interrupt(mut chat, t3t_at(0).ns)
+        let _ = ChatState.begin_turn(mut chat, "Again?", t3t_at(0).ns)
+        assert chat.await_fresh_turn
+        let wait = t3t_running(mut s)
+        // The launcher clears the flag on `Acked`; without it, the pill could never be cleared.
+        for ev in t3t_apply(mut s, mut chat, 30) { if ev is T3Event.Acked { .. } { chat.await_fresh_turn = false } }
+        let (scan, body) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 5_030), "t3_thread_read")
+        assert body.contains("\"view\":\"activity\"") && body.contains("\"limit\":20") && body.contains("\"maxCharsPerItem\":20000")
+        // The newest page is full of newer work, so the waiting request sits one page back.
+        let (older, page2) = t3t_call(t3t_answer(mut s, scan, "{\"thread\":{\"pendingRequestCount\":1},\"earlierPosition\":40,\"items\":[{\"type\":\"dynamic_tool\",\"runId\":\"run-1\",\"position\":41,\"status\":\"running\"}]}", 5_031), "t3_thread_read")
+        assert page2.contains("\"beforePosition\":40") && s.ops[0].phase == T3Phase.Running
+        let (poll, _) = t3t_call(t3t_answer(mut s, older, "{\"thread\":{\"pendingRequestCount\":1},\"earlierPosition\":2,\"items\":[{\"type\":\"$kind\",\"runId\":\"run-1\",\"position\":30,\"status\":\"waiting\"}]}", 5_032), "t3_thread_wait")
+        let _ = t3t_apply(mut s, mut chat, 5_032)
+        assert ChatState.needs_permission(chat) && chat.tools[0].name == pill && s.ops[0].phase == T3Phase.NeedsApproval
+        // Four minutes of thinking don't use up the two-minute budget.
+        assert t3t_sends(t3_net_tick(mut s, t3t_at(245_000))).len() == 0
+        let (scan2, _) = t3t_call(t3t_answer(mut s, poll, T3T_SLICE, 245_000), "t3_thread_read")
+        let _ = t3t_call(t3t_answer(mut s, scan2, "{\"thread\":{\"pendingRequestCount\":0},\"items\":[]}", 245_001), "t3_thread_wait")
+        let _ = t3t_apply(mut s, mut chat, 245_001)
+        assert !ChatState.needs_permission(chat) && s.ops[0].phase == T3Phase.Running && ChatState.is_live(chat)
+        assert !t3t_has_stopped(s) && ChatState.tool_summary(chat) == ""
+    }
+}
+
+test "another run's pending request never pauses this one" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    let (scan, _) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 5_000), "t3_thread_read")
+    let _ = t3t_call(t3t_answer(mut s, scan, "{\"thread\":{\"pendingRequestCount\":1},\"earlierPosition\":3,\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-0\",\"position\":4,\"status\":\"waiting\"},{\"type\":\"user_message\",\"runId\":\"run-1\",\"position\":9}]}", 5_001), "t3_thread_wait")
+    assert s.ops[0].phase == T3Phase.Running && !s.ops[0].pill
+    assert t3t_call(t3_net_tick(mut s, t3t_at(120_000)), "t3_thread_interrupt").1.contains("\"runId\":\"run-1\"")
+}
+
+test "ends in T3 Code clear the approval and say what happened" {
+    for (status, phase, word) in [("interrupted", ChatPhase.WaitingFirstToken, ""), ("failed", ChatPhase.Failed, "failed"), ("cancelled", ChatPhase.Failed, "cancelled"), ("rolled_back", ChatPhase.Failed, "rolled back")] {
+        let s = t3t_ready()
+        let chat = t3t_chat()
+        let wait = t3t_running(mut s)
+        let (scan, _) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 5_000), "t3_thread_read")
+        let (poll, _) = t3t_call(t3t_answer(mut s, scan, "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-1\",\"position\":9,\"status\":\"waiting\"}]}", 5_001), "t3_thread_wait")
+        let _ = t3t_apply(mut s, mut chat, 5_001)
+        assert ChatState.needs_permission(chat)
+        assert t3t_sends(t3t_answer(mut s, poll, t3t_status("run-1", status), 5_002)).len() == 0
+        let stopped = t3t_has_stopped(s)
+        let _ = t3t_apply(mut s, mut chat, 5_002)
+        assert !ChatState.needs_permission(chat) && chat.phase == phase && chat.error_msg.contains(word) && stopped == (status == "interrupted")
+        assert s.ops[0].phase == T3Phase.Idle
+    }
+}
