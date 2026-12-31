@@ -103,7 +103,7 @@ priv fn t3h_keeps(st: LauncherState, text: str) -> bool needs { HttpSimControl }
     st.live.ai.stash is .Some(c) && (c.held_prompt.contains(text) || c.turns.any(|t: ChatTurn| -> bool { t.user_prompt.contains(text) }))
 }
 
-priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act) -> Vec<str> needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     HttpSimControl.reset()
     let bad: Vec<str> = []
     let host = HostHandle { raw: 0 }
@@ -111,8 +111,6 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
     let now = std.sys.Clock.now()
     let x = T3Table { s: T3NetState {} }
     x.empty = card is T3Card.Empty
-    let st = t3t_launcher(ViewMode.Chat)
-    st.home = home.clone()
     // --- the conversation, through real keys and replies
     let steps: u64 = match card {
         T3Card.Blank | T3Card.Unsent | T3Card.Launching => 0
@@ -326,7 +324,13 @@ test "every conversation state survives every key, open or set aside" {
             for ci in 0..T3H_CARDS.len() {
                 for aside in [false, true] {
                     for ai in 0..T3H_ACTS.len() {
-                        for b in t3h_cell(home, T3H_CARDS[ci], aside, T3H_ACTS[ai]) { broken.push("${t3h_card_name(T3H_CARDS[ci])}${if aside { " (aside)" } else { "" }} / ${t3h_act_name(T3H_ACTS[ai])}: $b") }
+                        // Each cell is a launcher that owns its state from the start, like the real one.
+                        let st = t3t_launcher(ViewMode.Chat)
+                        st.home = home.clone()
+                        assert app_t3_claim(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
+                        let found = t3h_cell(mut st, T3H_CARDS[ci], aside, T3H_ACTS[ai])
+                        app_t3_disown(mut st)
+                        for b in found { broken.push("${t3h_card_name(T3H_CARDS[ci])}${if aside { " (aside)" } else { "" }} / ${t3h_act_name(T3H_ACTS[ai])}: $b") }
                     }
                 }
             }
@@ -410,6 +414,7 @@ test "no damaged private file is ever overwritten, and no credential is ever los
                         told = "$told ${st.overlay.toast}"
                     }
                 }
+                app_t3_shutdown(mut st, host)
                 let name = "$file $state / settings $settings / $act"
                 if kept.len() > 0 && !(t3_read_file(st.home, file) is ConfigRead.Text { text } && text == kept) { broken.push("$name: the damaged file changed") }
                 if state == "unreadable" && !(t3_read_file(st.home, file) is ConfigRead.Failed) { broken.push("$name: the unreadable file changed") }
@@ -432,12 +437,14 @@ test "no damaged private file is ever overwritten, and no credential is ever los
     }
 }
 
-/// Answer the newest open sign-in request whose address ends in `path`, even one that was cancelled.
+/// Answer the open sign-in requests whose address ends in `path`, even one that was cancelled.
 priv fn t3h_auth_reply(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, path: str, status: u16, body: str) needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let req_id: u64 = 0
-    for r in HttpSimControl.requests() { if r.url.ends_with(path) { req_id = r.req_id } }
-    if req_id == 0 { return () }
-    HttpSimControl.push_event(sim_http_resp(req_id, status, body, 0), false)
+    let ids: Vec<u64> = []
+    for r in HttpSimControl.requests() { if r.url.ends_with(path) { ids.push(r.req_id) } }
+    if ids.len() == 0 { return () }
+    // A sign-out can have two credentials to revoke. Of anything else only the newest is open.
+    let from = if path == "/revoke" { 0 } else { ids.len() - 1 }
+    for i in from..ids.len() { HttpSimControl.push_event(sim_http_resp(ids[i], status, body, 0), false) }
     app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
     app_t3_tick(mut st, host, std.sys.Clock.now())
 }
@@ -479,8 +486,11 @@ test "Disconnect wins at every stage of a sign-in, and Connect starts it over cl
                 // Whatever the first try still had open answers late.
                 if stage == "token" { t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-late")) }
                 if st.live.http.t3.grant.access_token == "token-late" || t3h_file_has(st.home, T3_GRANT_FILE, "token-late") { broken.push("$name: a late reply signed in") }
+                let revoked = HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/revoke") && r.body.contains("token=token-late") })
+                if (stage == "token") != revoked { broken.push("$name: the late token wasn't revoked") }
                 if act == "disconnect" {
                     t3h_auth_reply(mut st, mut vs, host, "/revoke", 200, "")
+                    app_t3_disown(mut st)
                     if start == "first" && stage != "token" && st.overlay.toast != "T3 Code sign-in cancelled" { broken.push("$name: says ${st.overlay.toast}") }
                     if st.overrides.t3_enabled || !(st.live.http.t3.conn is T3Conn.Disconnected) || st.live.http.t3.auth is .Some || st.live.http.t3.grant.is_set() { broken.push("$name: still signed in or signing in") }
                     if !(t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Missing) { broken.push("$name: the sign-in is still stored") }
@@ -491,6 +501,7 @@ test "Disconnect wins at every stage of a sign-in, and Connect starts it over cl
                 app_t3_tick(mut st, host, std.sys.Clock.now())
                 t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-again"))
                 if !(st.live.http.t3.conn is T3Conn.Ready) || !st.overrides.t3_enabled || !t3h_file_has(st.home, T3_GRANT_FILE, "token-again") || !t3h_file_has(st.home, T3_GRANT_FILE, "client-again") { broken.push("$name: the second sign-in didn't finish") }
+                app_t3_disown(mut st)
             } } }
             for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
             assert broken.len() == 0
