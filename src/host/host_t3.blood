@@ -20,6 +20,8 @@ pub struct T3HostState {
     pub anchor: T3Clock = T3Clock { ns: 0, s: 0 }
     /// Text a handoff gave back. It returns to the composer the next time Ask AI opens.
     pub returned: str = ""
+    /// The conversation whose uncertain question Return already warned about.
+    pub warned_sid: str = ""
 }
 
 priv const T3_REVOKE_RETRY_NS: u64 = 60_000_000_000
@@ -242,6 +244,21 @@ priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
             T3Event.Notice { msg } => app_t3_tell(mut st, host, msg, false, now_ns)
         }
     }
+    app_t3_sync_stopping(mut st)
+}
+
+/// Stopping… shows exactly while the client stops a conversation's run, whoever started the stop.
+priv fn app_t3_sync_stopping(mut st: LauncherState) {
+    if !st.is_live() { return () }
+    if st.chat.backend is AiBackend.T3Code { st.chat.stopping = t3_net_stopping(st.live.http.t3, ChatState.session_id(st.chat)) }
+    if st.live.ai.stash is .Some(old) && old.backend is AiBackend.T3Code {
+        let on = t3_net_stopping(st.live.http.t3, ChatState.session_id(old))
+        if old.stopping != on {
+            let chat = old.clone()
+            chat.stopping = on
+            st.live.ai.stash = .Some(chat)
+        }
+    }
 }
 
 /// The inspect hint belongs to the old thread only while it's on screen and its link is known.
@@ -265,8 +282,6 @@ priv fn t3_change_chat(mut chat: ChatState, change: T3ChatChange, now_ns: u64) {
     match change {
         T3ChatChange.Event { event } => {
             let _ = ChatState.apply_batch(mut chat, [event.clone()], now_ns)
-            // The stop can't be confirmed any more. A waiting follow-up goes out next, on a new thread.
-            if chat.phase is ChatPhase.Failed { chat.stopping = false }
         }
         T3ChatChange.Acked { model } => {
             // The client already drops late replies, so a confirmed run may speak at once.
@@ -275,11 +290,9 @@ priv fn t3_change_chat(mut chat: ChatState, change: T3ChatChange, now_ns: u64) {
         }
         T3ChatChange.Stopped => {
             ChatState.interrupt(mut chat, now_ns)
-            chat.stopping = false
         }
         T3ChatChange.Uncertain { msg } => {
             ChatState.interrupt(mut chat, now_ns)
-            chat.stopping = false
             chat.phase = ChatPhase.Failed
             chat.error_msg = msg.clone()
         }
@@ -305,6 +318,7 @@ priv fn app_t3_apply_chat(mut st: LauncherState, sid: str, change: T3ChatChange,
 /// What Return does about a failed question, when that isn't asking again.
 priv fn app_t3_error_hint(st: LauncherState, sid: str) -> str {
     if st.live.http.t3.conn is T3Conn.AuthRequired { return "" }
+    if t3_op_index(st.live.http.t3, sid) is .Some(i) && st.live.http.t3.ops[i].phase is T3Phase.Uncertain { return "Press ↵ twice to ask again" }
     match t3_net_end(st.live.http.t3, sid) {
         .Some(T3End.Unread) => "Press ↵ to read the answer again"
         .Some(T3End.Answered) => "Press ${st.platform.mod_symbol()}J to open it in T3 Code"
@@ -326,11 +340,14 @@ priv fn app_t3_chat_usable(st: LauncherState) -> bool {
 priv fn app_t3_submit(mut st: LauncherState, host: HostHandle, prompt: str, now_ns: u64) needs { Http, Store } {
     if prompt.len() == 0 { return () }
     if st.chat.held_prompt.len() > 0 {
-        if st.query.len() == 0 { app_set_query_plain(mut st, prompt) }
+        if st.query.len() == 0 { app_set_query_plain(mut st, prompt) } else if std.text.trim(st.query) != prompt { app_set_query_plain(mut st, "${st.query} $prompt") }
         app_set_toast(mut st, "One follow-up is already waiting", now_ns)
         return ()
     }
+    // Asked from Root, the composer may hold other text, like what a handoff returned. That stays.
+    let other = if std.text.trim(st.query) == prompt { "" } else { st.query.clone() }
     app_chat_clear_composer(mut st)
+    if other.len() > 0 { app_set_query_plain(mut st, other) }
     if ChatState.is_live(st.chat) {
         st.chat.held_prompt = prompt.clone()
         app_t3_stop(mut st, host, now_ns)
@@ -410,6 +427,12 @@ priv fn app_t3_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
             _ => ()
         }
     }
+    if st.is_live() && !app_t3_chat_usable(st) && st.live.t3.warned_sid != ChatState.session_id(st.chat) {
+        // Only the user can decide to run something twice.
+        st.live.t3.warned_sid = ChatState.session_id(st.chat)
+        app_set_toast(mut st, "That question may have run already. Press ↵ again to ask it on a new thread", now_ns)
+        return ()
+    }
     // A turn that once carried highlighted text is retried without it.
     let ambient = st.chat.turns[n - 1].context_label.starts_with("Selection")
     let plain = st.chat.turns[n - 1].user_prompt.clone()
@@ -439,11 +462,11 @@ priv fn app_t3_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
         ChatState.interrupt(mut st.chat, now_ns)
         return ()
     }
-    st.chat.stopping = true
     let clock = app_t3_clock(st, now_ns)
     let sid = ChatState.session_id(st.chat)
     let effs = t3_net_stop(mut st.live.http.t3, sid, clock)
     app_t3_run_effects(mut st, host, move effs, clock)
+    app_t3_sync_stopping(mut st)
 }
 
 /// Hand a conversation's thread to the detached table before its `ChatState` goes away.
