@@ -188,6 +188,8 @@ pub enum T3Effect {
     /// The stored sign-in isn't needed any more.
     DropGrant,
     SaveRevokes,
+    /// Exchange the code, now that this is on record. The launcher reports back with `t3_net_exchange`.
+    Exchange,
 }
 
 /// What the launcher should show or do next.
@@ -210,6 +212,8 @@ pub struct T3AuthFlow {
     pub flow: T3OAuthFlow
     pub grant_id: str
     pub client_id: str = ""
+    /// What the browser brought back, until it is exchanged.
+    pub code: str = ""
     pub reconnect: bool = false
 }
 
@@ -242,6 +246,9 @@ pub struct T3NetState {
     /// The user was told about a revoke that is neither stored nor confirmed.
     pub revoke_told: bool = false
     pub revokes: Vec<T3Revoke> = []
+    /// A code is being exchanged, so the server may have issued an access nobody has seen. Kept on disk with
+    /// `revokes`: if Switchblade ends before the answer, the next start says where to look.
+    pub unanswered: bool = false
     pub auth: Option<T3AuthFlow> = .None
     pub wires: Vec<T3Wire> = []
     pub events: Vec<T3Event> = []
