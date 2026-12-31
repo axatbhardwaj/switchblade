@@ -97,7 +97,8 @@ priv fn t3_read_failed(mut s: T3NetState, mut op: T3Op) {
 priv fn t3_next_offset(item: std.json.Value, from: u64) -> Result<Option<u64>, ()> {
     if !json_bool(item, "textTruncated", false) { return .Ok(.None) }
     let next = json_u64(item, "nextTextOffset", 0)
-    if next > from { .Ok(.Some(next)) } else { .Err(()) }
+    // Text has to come with it, or a broken server could keep this going forever.
+    if next > from && json_str(item, "text").len() > 0 { .Ok(.Some(next)) } else { .Err(()) }
 }
 
 priv fn t3_on_messages(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock) {
