@@ -622,7 +622,7 @@ priv fn chat_emit_model_picker(mut vs: LauncherViewState, chat: ChatState, full_
     let box_r = chat_picker_rect(shown)
     view_layer_box(mut vs, box_r, full_clip, 5, 12.0, RULE_W, vs.th.surface_row(Surface.Popover, State.Rest).with_alpha(1.0), view_glass_themed(vs.th, GlassTone.ChipRim))
     let in_r = ui.Rect { x: box_r.x + 10.0, y: box_r.y + 10.0, w: box_r.w - 20.0, h: 32.0 }
-    view_fill(mut vs, in_r, full_clip, 8.0, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.75))
+    view_layer_box(mut vs, in_r, full_clip, LAYER_OV, 8.0, 0.0, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.75), ui.Color.clear())
     let show_q = p.query.len() > 0
     view_ink_text(
         mut vs, in_r.inset_xy(10.0, (in_r.h - 20.0) * 0.5),
