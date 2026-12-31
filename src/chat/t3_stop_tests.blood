@@ -320,7 +320,10 @@ test "sign-in ends connected under a new grant, and an older grant's launch stay
     let token = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "http://127.0.0.1:3773" }))
     assert token.len() == 1 && token[0].1.contains("code=synthetic-code") && !t3_awaits_callback(s)
     let effs = t3_net_on_http(mut s, token[0].0, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-new\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", ""), t3t_at(20))
-    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.SaveGrant }) && s.conn == T3Conn.Ready && s.grant.grant_id == "00112233445566778899aabbccddeeff" && s.grant.access_token == "token-new"
+    // It counts once it is stored, and not before.
+    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.StoreFresh }) && s.conn == T3Conn.Authorizing && !s.grant.is_set()
+    effs = t3_net_on_stored(mut s, true, t3t_at(20))
+    assert s.conn == T3Conn.Ready && s.grant.grant_id == "00112233445566778899aabbccddeeff" && s.grant.access_token == "token-new"
     assert s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Uncertain && !t3t_sends(effs).any(|c: (u64, str)| -> bool { c.1.contains("t3_thread_list") })
 }
 
