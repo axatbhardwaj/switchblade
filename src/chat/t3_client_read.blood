@@ -22,6 +22,11 @@ priv fn t3_older_page(mut scan: T3Scan, value: std.json.Value, prev_run_id: str)
 }
 
 priv fn t3_on_activity(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock) {
+    // Neither an approval nor its answer adds time once the time is up. The deadline check that follows stops it.
+    if t3_out_of_time(op, now) {
+        op.scan = T3Scan {}
+        return ()
+    }
     let value = match reply {
         T3Reply.Data { value } => value
         _ => {
