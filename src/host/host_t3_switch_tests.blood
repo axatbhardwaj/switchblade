@@ -7,7 +7,11 @@ priv const T3S_CHATS: Vec<str> = ["blank", "failed", "refused follow-up", "answe
 
 /// Put `kind` of a chat into `st`, as it would be with T3 Code on.
 priv fn t3s_chat(mut st: LauncherState, kind: str, now: u64) {
-    if kind == "blank" { return () }
+    if kind == "blank" {
+        // A model was already picked for the first question.
+        st.chat.model = .Some("acme/alpha")
+        return ()
+    }
     let _ = ChatState.begin_turn(mut st.chat, "Why?", now)
     st.chat.phase = ChatPhase.Failed
     if kind == "OpenCode" {
@@ -54,6 +58,7 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
         std.sys.Fs.symlink("$dir-moved", dir)?
     }
     let st = t3w_open(home, false)
+    st.catalog.cmds = builtin_commands_for(Platform.Linux)
     t3s_chat(mut st, if starts_on { kind } else if kind == "blank" { "blank" } else { "OpenCode" }, now)
     if aside { app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now) }
     let path = host_config_path(home, "overrides.tsv")
@@ -98,6 +103,20 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
     if st.chat.turns.len() == 0 && t3 != on { bad.push("a blank chat is on the wrong backend") }
     if !on && st.live.http.t3.ops.len() > 0 { bad.push("a chat that is gone left an operation") }
     if kind == "OpenCode" && (t3 || st.chat.turns.len() != 1) { bad.push("an OpenCode chat didn't stay as it was") }
+    // What the chat shows is what will answer.
+    let was_t3 = starts_on
+    if st.chat.turns.len() == 0 && was_t3 != on && ChatState.active_model(st.chat) != st.chat.configured_model { bad.push("the model badge shows the other backend's model") }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    app_set_query_plain(mut st, "ask ai")
+    app_refresh_results(mut st, mut vs, host)
+    let named = false
+    for r in st.rows { if r.title == "Ask AI" && r.kind is DisplayRowKind.Command {
+        named = true
+        if r.subtitle.contains("T3 Code") != (app_ai_next_backend(st) is AiBackend.T3Code) { bad.push("Root says \"${r.subtitle}\" for a chat on the other backend") }
+    } }
+    if !named { bad.push("Root doesn't list Ask AI") }
+    app_set_query_plain(mut st, "")
+    app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
     // Text that never went out is kept for T3 Code, once, and never goes to the other backend.
     let unsent = starts_on && (kind == "failed" || kind == "refused follow-up")
     if !on && unsent && st.live.t3.returned != "Why?" { bad.push("the unsent text is \"${st.live.t3.returned}\"") }
