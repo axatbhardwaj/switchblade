@@ -9,27 +9,25 @@ priv fn t3_file_away(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
     if op.sole {
         t3_send(mut s, mut op, T3WireKind.Settle, "t3_thread_organize", "{\"threadId\":${jstr(op.thread_id)},\"action\":\"settle\"}", mut out)
     } else {
-        t3_send(mut s, mut op, T3WireKind.Sole, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"view\":\"messages\",\"limit\":1,\"runLimit\":$T3_RUN_LIST,\"maxCharsPerItem\":1}", mut out)
+        t3_send(mut s, mut op, T3WireKind.Sole, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"view\":\"messages\",\"limit\":1,\"runLimit\":$T3_RUN_LIST,\"maxCharsPerItem\":$T3_MAX_CHARS}", mut out)
     }
 }
 
 /// Settle only a thread whose every run is ours. Any other is let go as it is.
 priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, mut out: Vec<T3Effect>) {
-    let value = match reply {
-        T3Reply.Data { value } => value
+    let items = match (if reply is T3Reply.Data { value } { json_get(value, "recentRuns") } else { Option<std.json.Value>.None }) {
+        .Some(std.json.Value.List { items }) => items
         _ => {
-            // Unknown for now, so the row stays for a later sweep.
+            // No list, so nothing is known yet. The row stays for a later sweep.
             t3_orphan_row(mut s.rows, op.sid)
             op.done = true
             return ()
         }
     }
     // As many runs as we started, our newest among them, and room for more that would have shown.
-    if json_get(value, "recentRuns") is .Some(std.json.Value.List { items }) {
-        let newest = false
-        for i in 0..items.len() { if json_str(items[i], "runId") == op.run_id { newest = true } }
-        op.sole = newest && items.len() == op.runs && items.len() < T3_RUN_LIST
-    }
+    let newest = false
+    for i in 0..items.len() { if json_str(items[i], "runId") == op.run_id { newest = true } }
+    op.sole = newest && items.len() == op.runs && items.len() < T3_RUN_LIST
     if !op.sole {
         t3_drop_row(mut s, op.sid, "", mut out)
         op.done = true
