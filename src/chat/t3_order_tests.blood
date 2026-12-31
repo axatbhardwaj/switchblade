@@ -282,7 +282,7 @@ test "a token issued to a sign-in nobody waits for any more is revoked" {
         let s = if act == "disconnect first" { T3NetState {} } else { t3t_ready() }
         if act != "disconnect first" { s.conn = T3Conn.AuthRequired }
         t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
-        let (wire, _) = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))[0]
+        let (wire, _) = t3t_sends(t3t_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))[0]
         let effs = if act == "connect again" { t3_net_connect(mut s, t3t_flow(), "ffeeddccbbaa99887766554433221100") } else { t3_net_disconnect(mut s, t3t_at(20)) }
         assert !effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == wire })
         s.events = []
@@ -302,7 +302,7 @@ test "a token issued to a sign-in nobody waits for any more is revoked" {
 test "a token Switchblade can't use is revoked, not dropped" {
     let s = T3NetState {}
     t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
-    let (wire, _) = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))[0]
+    let (wire, _) = t3t_sends(t3t_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))[0]
     let sent = t3t_sends(t3_net_on_http(mut s, wire, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-narrow\",\"expires_in\":2592000,\"scope\":\"orchestration:read\"}", ""), t3t_at(30)))
     assert sent.len() == 1 && sent[0].1.contains("token=token-narrow") && !s.grant.is_set() && s.conn == T3Conn.Disconnected
 }
@@ -311,7 +311,7 @@ test "a sign-in whose answer never came says where to look" {
     for (reply, unknown) in [("timeout", true), ("dropped", true), ("server error", true), ("unreadable", true), ("no token", true), ("refused", false), ("never left", false)] {
         let s = T3NetState {}
         t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
-        let (wire, _) = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))[0]
+        let (wire, _) = t3t_sends(t3t_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))[0]
         s.events = []
         let _ = t3_net_on_http(mut s, wire, match reply {
             "timeout" => HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
