@@ -498,14 +498,19 @@ priv fn app_t3_detach(mut st: LauncherState, host: HostHandle, sid: str, dismiss
     app_t3_run_effects(mut st, host, move effs, clock)
 }
 
-/// New Thread on an uncertain conversation, or on a blank chat that points at one, forgets it.
-priv fn app_t3_dismiss_uncertain(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
-    if !(st.chat.backend is AiBackend.T3Code) || !st.is_live() { return () }
-    let sid = ChatState.session_id(st.chat)
-    if t3_net_is_spent(st.live.http.t3, sid) { app_t3_detach(mut st, host, sid, true, now_ns) } else if st.chat.turns.len() == 0 && t3_uncertain_row(st.live.http.t3.rows) is .Some(r) {
-        let effs: Vec<T3Effect> = []
-        t3_forget_row(mut st.live.http.t3, r, mut effs)
-        app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
-        app_ai_sync_server(mut st)
+/// New Thread. On an uncertain conversation it forgets that one too. On a blank chat that points at a lost run it
+/// only dismisses the run: there is no thread to leave, and what is being written stays.
+priv fn app_t3_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if st.chat.backend is AiBackend.T3Code && st.is_live() {
+        let sid = ChatState.session_id(st.chat)
+        if t3_net_is_spent(st.live.http.t3, sid) { app_t3_detach(mut st, host, sid, true, now_ns) } else if st.chat.turns.len() == 0 && t3_uncertain_row(st.live.http.t3.rows) is .Some(r) {
+            let effs: Vec<T3Effect> = []
+            t3_forget_row(mut st.live.http.t3, r, mut effs)
+            app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
+            app_ai_sync_server(mut st)
+            app_set_toast(mut st, "Dismissed. That run isn't listed here any more", now_ns)
+            return ()
+        }
     }
+    app_chat_new_thread(mut st, host, now_ns)
 }
