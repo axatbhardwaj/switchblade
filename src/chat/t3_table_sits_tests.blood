@@ -1,0 +1,467 @@
+/// The situations, events and healthy fake server behind the T3 Code tables. Everything is built from real
+/// calls and replies. Synthetic data only.
+namespace switchblade
+
+@derive(Copy, Eq)
+enum T3Sit { LaunchUnsent, LaunchSent, LaunchLost, LaunchFound, Running, Scanning, Approval, Reading, SendUnsent, SendSent, StopUnacked, StopSendUnacked, StopAsked, StopConfirming, Answered, Unread, Stopped, Failed, NotSent, Uncertain, Recovering, SessionGone, Browsing, LaunchShared }
+
+priv const T3X_SITS: Vec<T3Sit> = [T3Sit.LaunchUnsent, T3Sit.LaunchSent, T3Sit.LaunchLost, T3Sit.LaunchFound, T3Sit.Running, T3Sit.Scanning, T3Sit.Approval, T3Sit.Reading, T3Sit.SendUnsent, T3Sit.SendSent, T3Sit.StopUnacked, T3Sit.StopSendUnacked, T3Sit.StopAsked, T3Sit.StopConfirming, T3Sit.Answered, T3Sit.Unread, T3Sit.Stopped, T3Sit.Failed, T3Sit.NotSent, T3Sit.Uncertain, T3Sit.Recovering, T3Sit.SessionGone, T3Sit.Browsing, T3Sit.LaunchShared]
+
+@derive(Copy, Eq)
+enum T3In { Nothing, Refresh, DesktopRun, Ask, Stop, Detach, Dismiss, Release, Unsettle, Reread, Disconnect, Tick6, Tick21, Tick121, Tick601, Good, OtherRun, Vague, Refused, NoSession, NoAuth, Dropped, Outage, TimedOut, Garbage }
+
+priv const T3X_INPUTS: Vec<T3In> = [T3In.Nothing, T3In.Refresh, T3In.DesktopRun, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Unsettle, T3In.Reread, T3In.Disconnect, T3In.Tick6, T3In.Tick21, T3In.Tick121, T3In.Tick601, T3In.Good, T3In.OtherRun, T3In.Vague, T3In.Refused, T3In.NoSession, T3In.NoAuth, T3In.Dropped, T3In.Outage, T3In.TimedOut, T3In.Garbage]
+priv const T3X_SECOND: Vec<T3In> = [T3In.Nothing, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Reread, T3In.Disconnect, T3In.Tick21, T3In.Good, T3In.Dropped, T3In.Outage, T3In.NoAuth, T3In.NoSession, T3In.DesktopRun, T3In.TimedOut]
+
+/// Which open request the server answers next.
+@derive(Copy, Eq)
+enum T3Order { Oldest, Newest, Alternate }
+
+/// The client, the fake server's memory of the one thread, and what broke a rule.
+struct T3Table {
+    s: T3NetState
+    ms: u64 = 0
+    /// The newest run on the thread, whether it exists, ended by itself, or was asked to stop.
+    run: str = "run-1"
+    started: bool = false
+    over: bool = false
+    stopped: bool = false
+    asks: u64 = 0
+    interrupts: u64 = 0
+    /// The user has the thread, so nothing may touch it.
+    released: bool = false
+    /// The run ends without a written answer.
+    empty: bool = false
+    /// The session the server knows, and the one each request was sent in. Any other session gets a 404.
+    live: str = "session-1"
+    sessions: Vec<(u64, str)> = []
+    inits: u64 = 1
+    /// Our runs on the thread, whether the user started one there too, and how often it was filed away.
+    mine: u64 = 0
+    desktop: bool = false
+    settles: u64 = 0
+    order: T3Order = T3Order.Oldest
+    turn: u64 = 0
+    bad: Vec<str> = []
+}
+
+/// A situation for every phase and every end. A new one doesn't compile until it has a row here.
+priv fn t3x_phase_sit(p: T3Phase) -> T3Sit {
+    match p {
+        T3Phase.Launching => T3Sit.LaunchSent
+        T3Phase.Sending => T3Sit.SendSent
+        T3Phase.Running => T3Sit.Running
+        T3Phase.NeedsApproval => T3Sit.Approval
+        T3Phase.Reading => T3Sit.Reading
+        T3Phase.Stopping => T3Sit.StopAsked
+        T3Phase.Idle => T3Sit.Answered
+        T3Phase.Uncertain => T3Sit.Uncertain
+    }
+}
+priv fn t3x_end_sit(e: T3End) -> T3Sit {
+    match e {
+        T3End.Answered => T3Sit.Answered
+        T3End.Unread => T3Sit.Unread
+        T3End.Stopped => T3Sit.Stopped
+        T3End.Failed => T3Sit.Failed
+        T3End.NotSent => T3Sit.NotSent
+    }
+}
+
+priv fn t3x_names_our_run(x: T3Table, body: str) -> bool {
+    for n in 1..(x.mine + 1) { if body.contains("\"runId\":\"run-$n\"") { return true } }
+    false
+}
+
+/// Check and remember what the client just sent.
+priv fn t3x_sent(mut x: T3Table, effs: Vec<T3Effect>) {
+    for e in effs {
+        if e is T3Effect.Send { wire_id, spec, body, guarded } {
+            let session = for h in spec.headers { if h.name == "Mcp-Session-Id" { break h.value.clone() } } else { "" }
+            if session.len() > 0 {
+                // A retry goes out under the same number, so only its newest session counts.
+                x.sessions.retain(|p: (u64, str)| -> bool { p.0 != wire_id })
+                x.sessions.push((wire_id, session))
+            }
+            else if body.contains("\"tools/call\"") || body.contains("notifications/initialized") { x.bad.push("a call left without its session") }
+            if body.contains("\"settle\"") {
+                x.settles = x.settles + 1
+                if x.desktop { x.bad.push("a thread the user works in was filed away") }
+                if x.s.ops.any(|o: T3Op| -> bool { o.thread_id == "thread-a" && !(o.phase is T3Phase.Uncertain) }) { x.bad.push("a thread was filed away under its open chat") }
+            }
+            let asks = body.contains("\"name\":\"t3_thread_launch\"") || body.contains("\"name\":\"t3_thread_send\"")
+            if asks {
+                x.asks = x.asks + 1
+                if !guarded || !x.s.rows.any(|r: T3Row| -> bool { r.request_id.len() > 0 && body.contains(jstr(r.request_id)) }) { x.bad.push("a question left before its row was written") }
+            }
+            // The handoff itself brings the thread back from the settled list.
+            if x.released && body.contains("thread-a") && !body.contains("\"unsettle\"") { x.bad.push("a handed-off thread was touched") }
+            if body.contains("\"name\":\"t3_thread_interrupt\"") {
+                x.interrupts = x.interrupts + 1
+                if !body.contains("\"threadId\":\"thread-a\"") || !t3x_names_our_run(x, body) || body.contains("\"stop\"") { x.bad.push("an interrupt that isn't about our run") }
+            }
+        }
+    }
+}
+
+/// The server starts another run of ours.
+priv fn t3x_new_run(mut x: T3Table) {
+    x.mine = x.mine + 1
+    x.run = "run-${x.mine}"
+    x.started = true
+    x.over = false
+    x.stopped = false
+}
+
+/// What a healthy server answers to `w`.
+priv fn t3x_good(mut x: T3Table, w: T3Wire) -> HttpEvent {
+    let ended = if x.stopped { "interrupted" } else { "completed" }
+    for (id, session) in x.sessions { if id == w.id && session != x.live && !(w.kind is T3WireKind.Init) { return t3t_http(404, "{}", "") } }
+    let payload = match w.kind {
+        T3WireKind.Init => {
+            x.inits = x.inits + 1
+            x.live = "session-${x.inits}"
+            return t3t_http(200, "{\"jsonrpc\":\"2.0\",\"id\":${w.id},\"result\":{\"protocolVersion\":\"2025-06-18\"}}", "mcp-session-id=${x.live}\n")
+        }
+        T3WireKind.Initialized => return t3t_http(202, "", "")
+        T3WireKind.Register | T3WireKind.Token | T3WireKind.Revoke | T3WireKind.RevokeQueued => return t3t_http(200, "{}", "")
+        T3WireKind.Catalog | T3WireKind.Search => T3T_CAPS
+        T3WireKind.Launch => {
+            t3x_new_run(mut x)
+            "{\"threadId\":\"thread-a\",\"runId\":\"${x.run}\",\"link\":\"$T3T_LINK\"}"
+        }
+        T3WireKind.Send => {
+            t3x_new_run(mut x)
+            "{\"threadId\":\"thread-a\",\"runId\":\"${x.run}\",\"delivery\":\"started\"}"
+        }
+        T3WireKind.Wait => { x.over = true; t3t_status(x.run, ended) }
+        T3WireKind.Activity => "{\"thread\":{\"pendingRequestCount\":0},\"items\":[]}"
+        T3WireKind.Messages => "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"${x.run}\",\"position\":2,\"text\":\"ok\"}]}"
+        T3WireKind.ItemText => "{\"items\":[{\"itemId\":\"item-1\",\"text\":\"ok\"}]}"
+        T3WireKind.Lookup => if x.mine == 0 { "{\"threads\":[]}" } else { "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}" }
+        T3WireKind.FindRun | T3WireKind.Sole => {
+            let runs: Vec<str> = []
+            if x.desktop { runs.push("{\"runId\":\"run-7\",\"ordinal\":${x.mine + 1},\"status\":\"running\"}") }
+            for i in 0..x.mine {
+                let n = x.mine - i
+                runs.push("{\"runId\":\"run-$n\",\"ordinal\":$n,\"status\":\"${if n < x.mine || x.over { ended } else { "running" }}\"}")
+            }
+            "{\"recentRuns\":[${std.text.join(runs, ",")}]}"
+        }
+        T3WireKind.Interrupt => if x.over { "{\"threadId\":\"thread-a\",\"runId\":null,\"status\":\"no_active_run\"}" } else {
+            x.stopped = true
+            "{\"threadId\":\"thread-a\",\"runId\":\"${x.run}\",\"status\":\"interrupt_requested\"}"
+        }
+        T3WireKind.Settle | T3WireKind.Unsettle => "{}"
+    }
+    t3t_result(w.id, payload)
+}
+
+/// A well-formed answer about somebody else's run.
+priv fn t3x_other(w: T3Wire) -> HttpEvent {
+    t3t_result(w.id, match w.kind {
+        T3WireKind.Launch => "{\"threadId\":\"\",\"runId\":\"\"}"
+        T3WireKind.Send => "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"delivery\":\"steered\"}"
+        T3WireKind.Wait => t3t_status("run-7", "running")
+        T3WireKind.Interrupt => "{\"threadId\":\"thread-a\",\"runId\":\"run-7\",\"status\":\"cancelled\"}"
+        T3WireKind.Lookup => "{\"threads\":[]}"
+        T3WireKind.FindRun | T3WireKind.Sole => "{\"recentRuns\":[{\"runId\":\"run-7\",\"ordinal\":2,\"status\":\"running\"}]}"
+        _ => "{\"items\":[{\"itemId\":\"item-7\",\"type\":\"assistant_message\",\"runId\":\"run-7\",\"position\":2,\"text\":\"no\"}]}"
+    })
+}
+
+priv fn t3x_answer(mut x: T3Table, id: u64, ev: HttpEvent) {
+    x.ms = x.ms + 5
+    let effs = t3_net_on_http(mut x.s, id, ev, t3t_at(x.ms))
+    t3x_sent(mut x, effs)
+}
+
+priv fn t3x_tick(mut x: T3Table, ms: u64) {
+    x.ms = x.ms + ms
+    let effs = t3_net_tick(mut x.s, t3t_at(x.ms))
+    t3x_sent(mut x, effs)
+}
+
+/// The next request the server answers.
+priv fn t3x_wire(x: T3Table) -> Option<T3Wire> {
+    let open: Vec<T3Wire> = []
+    for w in x.s.wires { if w.sent { open.push(T3Wire { id: w.id, kind: w.kind, sid: w.sid.clone(), tool: w.tool.clone(), args: w.args.clone(), sent: true }) } }
+    if open.len() == 0 { return .None }
+    let last = match x.order {
+        T3Order.Oldest => false
+        T3Order.Newest => true
+        T3Order.Alternate => x.turn % 2 == 0
+    }
+    .Some(open[if last { open.len() - 1 } else { 0 }].clone())
+}
+
+priv fn t3x_good_one(mut x: T3Table) {
+    if t3x_wire(x) is .Some(w) {
+        let ev = t3x_good(mut x, w)
+        x.turn = x.turn + 1
+        t3x_answer(mut x, w.id, ev)
+    }
+}
+
+/// Apply one action, timer or reply. False when it can't happen here.
+priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
+    let at = t3t_at(x.ms + 1)
+    match input {
+        T3In.Nothing => ()
+        // The user opens the thread in T3 Code and asks something there.
+        T3In.DesktopRun => {
+            if x.mine == 0 { return false }
+            x.desktop = true
+        }
+        // Ctrl+M asks for the model list whatever else is going on.
+        T3In.Refresh => {
+            if !(x.s.conn is T3Conn.Ready) { return false }
+            let effs: Vec<T3Effect> = []
+            t3_refresh_catalog(mut x.s, "", mut effs)
+            t3x_sent(mut x, effs)
+        }
+        T3In.Ask => {
+            // A chat that let its thread go is replaced by one with a new id. The launcher table covers that.
+            if x.released || (x.mine > 0 && x.s.ops.len() == 0) { return false }
+            let (_, effs) = t3_net_ask(mut x.s, T3Ask { sid: T3T_SID, title: "Synthetic question", prompt: "And then?" }, at)
+            t3x_sent(mut x, effs)
+        }
+        T3In.Stop => { let effs = t3_net_stop(mut x.s, T3T_SID, at); t3x_sent(mut x, effs) }
+        T3In.Detach | T3In.Dismiss => { let effs = t3_net_detach(mut x.s, T3T_SID, input is T3In.Dismiss, at); t3x_sent(mut x, effs) }
+        T3In.Release => {
+            if t3_net_link(x.s, T3T_SID) == "" { return false }
+            x.released = true
+            let effs = t3_net_release(mut x.s, T3T_SID)
+            t3x_sent(mut x, effs)
+        }
+        T3In.Unsettle => {
+            // Only a handoff asks for this, on a thread with a link.
+            if t3_net_link(x.s, T3T_SID) == "" { return false }
+            let effs = t3_net_unsettle(mut x.s, T3T_SID)
+            t3x_sent(mut x, effs)
+        }
+        T3In.Reread => {
+            let before = x.asks
+            if t3_net_reread(mut x.s, T3T_SID, at) is .Some(effs) { t3x_sent(mut x, effs) }
+            if x.asks != before { x.bad.push("reading an answer again asked the question again") }
+        }
+        T3In.Disconnect => { let effs = t3_net_disconnect(mut x.s, at); t3x_sent(mut x, effs) }
+        T3In.Tick6 => t3x_tick(mut x, 6_000)
+        T3In.Tick21 => t3x_tick(mut x, 21_000)
+        T3In.Tick121 => t3x_tick(mut x, 121_000)
+        T3In.Tick601 => t3x_tick(mut x, 601_000)
+        // The server is down until every retry is used up.
+        T3In.Outage => {
+            if t3x_wire(x) is .None { return false }
+            if x.s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Launch && w.sent }) { t3x_new_run(mut x) }
+            for _ in 0..12 {
+                if t3x_wire(x) is .Some(w) { t3x_answer(mut x, w.id, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }) } else { t3x_tick(mut x, 3_100) }
+            }
+        }
+        T3In.Good => {
+            if t3x_wire(x) is .None { return false }
+            t3x_good_one(mut x)
+        }
+        T3In.OtherRun | T3In.Vague | T3In.Refused | T3In.NoSession | T3In.NoAuth | T3In.Dropped | T3In.TimedOut | T3In.Garbage => {
+            let w = t3x_wire(x) ?? return false
+            if input is T3In.NoSession { x.live = "gone" }
+            if input is T3In.OtherRun && w.kind is T3WireKind.Sole { x.desktop = true }
+            // A handshake is about no run at all.
+            if input is T3In.OtherRun && (w.kind is T3WireKind.Init || w.kind is T3WireKind.Initialized) { return false }
+            // A refused question never became a run.
+            if (input is T3In.Refused || input is T3In.NoSession || input is T3In.NoAuth) && (w.kind is T3WireKind.Launch || w.kind is T3WireKind.Send) { x.over = true }
+            // A launch whose answer got lost still started a run.
+            let lost = input is T3In.Dropped || input is T3In.TimedOut || input is T3In.Garbage || input is T3In.OtherRun || input is T3In.Vague
+            if w.kind is T3WireKind.Launch && lost { t3x_new_run(mut x) }
+            let ev = match input {
+                T3In.OtherRun => t3x_other(w)
+                T3In.Vague => t3t_result(w.id, "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"orchestration_error\",\"message\":\"synthetic\"}")
+                T3In.Refused => t3t_result(w.id, "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"invalid_request\",\"message\":\"synthetic\"}")
+                T3In.NoSession => t3t_http(404, "{}", "")
+                T3In.NoAuth => t3t_http(401, "{}", "")
+                T3In.Dropped => HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }
+                T3In.TimedOut => HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
+                _ => t3t_http(200, "not json", "")
+            }
+            t3x_answer(mut x, w.id, ev)
+        }
+    }
+    true
+}
+
+priv fn t3x_phase_name(p: T3Phase) -> str {
+    match p {
+        T3Phase.Launching => "launching"
+        T3Phase.Sending => "sending"
+        T3Phase.Running => "running"
+        T3Phase.NeedsApproval => "approval"
+        T3Phase.Reading => "reading"
+        T3Phase.Stopping => "stopping"
+        T3Phase.Idle => "idle"
+        T3Phase.Uncertain => "uncertain"
+    }
+}
+
+priv fn t3x_ask(mut x: T3Table) {
+    let effs = t3t_ask(mut x.s, "Why?", x.ms)
+    t3x_sent(mut x, effs)
+}
+
+/// Build `sit` through real calls and replies.
+priv fn t3x_build(sit: T3Sit) -> T3Table {
+    let x = T3Table { s: t3t_ready() }
+    match sit {
+        T3Sit.LaunchUnsent => {
+            x.ms = 20_000
+            t3x_ask(mut x)
+        }
+        T3Sit.LaunchSent => t3x_ask(mut x)
+        T3Sit.LaunchLost => {
+            t3x_ask(mut x)
+            let _ = t3x_apply(mut x, T3In.TimedOut)
+        }
+        T3Sit.LaunchFound => {
+            t3x_ask(mut x)
+            let _ = t3x_apply(mut x, T3In.TimedOut)
+            t3x_good_one(mut x)
+        }
+        T3Sit.Running => {
+            t3x_ask(mut x)
+            t3x_good_one(mut x)
+        }
+        T3Sit.Scanning | T3Sit.Approval => {
+            x = t3x_build(T3Sit.Running)
+            if t3x_wire(x) is .Some(w) { t3x_answer(mut x, w.id, t3t_result(w.id, T3T_SLICE)) }
+            if sit is T3Sit.Approval && t3x_wire(x) is .Some(w) { t3x_answer(mut x, w.id, t3t_result(w.id, "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-1\",\"position\":9,\"status\":\"waiting\"}]}")) }
+        }
+        T3Sit.Reading => {
+            x = t3x_build(T3Sit.Running)
+            t3x_good_one(mut x)
+        }
+        T3Sit.Answered => {
+            x = t3x_build(T3Sit.Reading)
+            t3x_good_one(mut x)
+        }
+        T3Sit.Unread => {
+            x = t3x_build(T3Sit.Reading)
+            let _ = t3x_apply(mut x, T3In.Refused)
+        }
+        T3Sit.SendSent => {
+            x = t3x_build(T3Sit.Answered)
+            t3x_ask(mut x)
+        }
+        T3Sit.SendUnsent => {
+            x = t3x_build(T3Sit.Answered)
+            x.ms = 20_000
+            t3x_ask(mut x)
+        }
+        T3Sit.StopUnacked | T3Sit.StopSendUnacked | T3Sit.StopAsked => {
+            x = t3x_build(if sit is T3Sit.StopUnacked { T3Sit.LaunchSent } else if sit is T3Sit.StopSendUnacked { T3Sit.SendSent } else { T3Sit.Running })
+            let _ = t3x_apply(mut x, T3In.Stop)
+        }
+        T3Sit.StopConfirming => {
+            x = t3x_build(T3Sit.StopAsked)
+            t3x_good_one(mut x)
+        }
+        T3Sit.Stopped => {
+            x = t3x_build(T3Sit.StopConfirming)
+            t3x_good_one(mut x)
+        }
+        T3Sit.Failed => {
+            x = t3x_build(T3Sit.Running)
+            x.over = true
+            if t3x_wire(x) is .Some(w) { t3x_answer(mut x, w.id, t3t_result(w.id, t3t_status("run-1", "failed"))) }
+        }
+        T3Sit.NotSent => {
+            x = t3x_build(T3Sit.SendUnsent)
+            let _ = t3x_apply(mut x, T3In.Stop)
+            t3x_good_one(mut x)
+        }
+        T3Sit.Uncertain => {
+            x = t3x_build(T3Sit.Running)
+            let _ = t3x_apply(mut x, T3In.OtherRun)
+        }
+        // The chat lost its run, and the sweep is stopping that same run.
+        T3Sit.Recovering => {
+            x = t3x_build(T3Sit.Running)
+            let _ = t3x_apply(mut x, T3In.Vague)
+            let _ = t3x_apply(mut x, T3In.Tick21)
+        }
+        // The model picker opened while the run's wait is still open.
+        T3Sit.Browsing => {
+            x = t3x_build(T3Sit.Running)
+            let _ = t3x_apply(mut x, T3In.Refresh)
+        }
+        // A desktop turn already runs on the thread the lost launch is looked up on.
+        T3Sit.LaunchShared => {
+            x = t3x_build(T3Sit.LaunchFound)
+            x.desktop = true
+        }
+        // At rest, with a connection checked moments ago and no session.
+        T3Sit.SessionGone => {
+            x = t3x_build(T3Sit.Answered)
+            let _ = t3x_apply(mut x, T3In.Unsettle)
+            let _ = t3x_apply(mut x, T3In.NoSession)
+        }
+    }
+    x
+}
+
+priv fn t3x_sit_name(v: T3Sit) -> str {
+    match v {
+        T3Sit.LaunchUnsent => "launch unsent"
+        T3Sit.LaunchSent => "launch sent"
+        T3Sit.LaunchLost => "launch lost"
+        T3Sit.LaunchFound => "launch found"
+        T3Sit.Running => "running"
+        T3Sit.Scanning => "scanning"
+        T3Sit.Approval => "approval"
+        T3Sit.Reading => "reading"
+        T3Sit.SendUnsent => "send unsent"
+        T3Sit.SendSent => "send sent"
+        T3Sit.StopUnacked => "stop unacked"
+        T3Sit.StopSendUnacked => "stop send unacked"
+        T3Sit.StopAsked => "stop asked"
+        T3Sit.StopConfirming => "stop confirming"
+        T3Sit.Answered => "answered"
+        T3Sit.Unread => "unread"
+        T3Sit.Stopped => "stopped"
+        T3Sit.Failed => "failed"
+        T3Sit.NotSent => "not sent"
+        T3Sit.Uncertain => "uncertain"
+        T3Sit.Recovering => "recovering"
+        T3Sit.SessionGone => "session gone"
+        T3Sit.Browsing => "browsing models"
+        T3Sit.LaunchShared => "launch shared"
+    }
+}
+
+priv fn t3x_in_name(v: T3In) -> str {
+    match v {
+        T3In.Nothing => "nothing"
+        T3In.Refresh => "refresh"
+        T3In.DesktopRun => "desktop run"
+        T3In.Ask => "ask"
+        T3In.Stop => "stop"
+        T3In.Detach => "detach"
+        T3In.Dismiss => "dismiss"
+        T3In.Release => "release"
+        T3In.Unsettle => "unsettle"
+        T3In.Reread => "reread"
+        T3In.Disconnect => "disconnect"
+        T3In.Tick6 => "tick 6"
+        T3In.Tick21 => "tick 21"
+        T3In.Tick121 => "tick 121"
+        T3In.Tick601 => "tick 601"
+        T3In.Good => "good"
+        T3In.OtherRun => "other run"
+        T3In.Vague => "vague"
+        T3In.Refused => "refused"
+        T3In.NoSession => "no session"
+        T3In.NoAuth => "no auth"
+        T3In.Dropped => "dropped"
+        T3In.Outage => "outage"
+        T3In.TimedOut => "timed out"
+        T3In.Garbage => "garbage"
+    }
+}
