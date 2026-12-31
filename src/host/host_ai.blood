@@ -101,6 +101,10 @@ priv fn app_ai_label_fallback(mut st: LauncherState) {
 /// and a question asked from Root never carries a clip staged earlier, since its chip isn't on screen.
 priv fn app_ai_accepts_ask(mut st: LauncherState, now_ns: u64) -> bool {
     if !(app_ai_next_backend(st) is AiBackend.T3Code) { return true }
+    if st.live.t3.request is T3Request.Disconnect || st.live.http.t3.conn is T3Conn.Disconnecting {
+        app_set_toast(mut st, "T3 Code is disconnecting. Your question is still here, so ask again in a moment", now_ns)
+        return false
+    }
     if st.mode is ViewMode.Root { st.chat.ctx = ContextAttachment.empty() }
     if st.chat.attachments.len() == 0 { return true }
     app_set_toast(mut st, if st.chat.session_created { "Attachments aren't supported on T3 Code yet — press ${st.platform.mod_symbol()}J to continue in T3 Code" } else { "Attachments aren't supported on T3 Code yet" }, now_ns)
