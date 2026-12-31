@@ -3,11 +3,11 @@
 namespace switchblade
 
 priv const T3S_ROUTES: Vec<str> = ["connect", "disconnect", "unusable folder", "taken over on", "taken over off", "taken over without settings", "taken over unreadable", "folder replaced", "disconnect without a sign-in"]
-priv const T3S_CHATS: Vec<str> = ["blank", "failed", "refused follow-up", "answered", "OpenCode"]
+priv const T3S_CHATS: Vec<str> = ["blank", "draft", "failed", "refused follow-up", "answered", "OpenCode"]
 
 /// Put `kind` of a chat into `st`, as it would be with T3 Code on.
 priv fn t3s_chat(mut st: LauncherState, kind: str, now: u64) {
-    if kind == "blank" {
+    if kind == "blank" || kind == "draft" {
         // A model was already picked for the first question.
         st.chat.model = .Some("acme/alpha")
         return ()
@@ -73,10 +73,15 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
     let st = t3w_open(home, false)
     st.catalog.cmds = builtin_commands_for(Platform.Linux)
     OverrideStore.set_fallback_keys(mut st.overrides, ["cmd:chat"])
-    t3s_chat(mut st, if starts_on { kind } else if kind == "blank" { "blank" } else { "OpenCode" }, now)
+    t3s_chat(mut st, if starts_on { kind } else if kind == "blank" || kind == "draft" { "blank" } else { "OpenCode" }, now)
     if aside { app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now) }
     // Root is open with an answer to offer. Nothing rebuilds its list while the switch happens.
-    if !aside {
+    // Or Ask AI is open, and something is typed but not sent.
+    let typing = kind == "draft" && !aside
+    if typing {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        app_set_query_plain(mut st, "My draft")
+    } else if !aside {
         app_enter_mode(mut st, mut vs, host, ViewMode.Root)
         app_set_query_plain(mut st, if kind == "failed" || kind == "OpenCode" { "how do magnets work" } else { "ask ai" })
         app_refresh_results(mut st, mut vs, host)
@@ -115,7 +120,12 @@ priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> need
     let on = app_t3_on(st)
     let want_on = route == "connect" || route == "taken over on" || route == "taken over unreadable" || route == "folder replaced"
     if on != want_on { bad.push("T3 Code is ${if on { "on" } else { "off" }}") }
-    if !aside {
+    if typing {
+        if st.query != (if on { "My draft" } else { "" }) { bad.push("the composer has \"${st.query}\"") }
+        if st.live.t3.returned != (if on { "" } else { "My draft" }) { bad.push("the draft kept for T3 Code is \"${st.live.t3.returned}\"") }
+        st.live.t3.returned = ""
+        app_chat_clear_composer(mut st)
+    } else if !aside {
         t3s_check_labels(st, mut bad)
         app_set_query_plain(mut st, "")
         app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
