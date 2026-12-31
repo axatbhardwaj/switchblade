@@ -66,10 +66,10 @@ priv fn app_t3_drop_grant(mut st: LauncherState) needs { Store } {
 
 /// Why a new sign-in would overwrite something that still matters, or "" when it can start.
 priv fn app_t3_connect_refusal(mut st: LauncherState) -> str needs { Store } {
-    if st.overrides.read_failed { return "Couldn't read Switchblade's settings, so T3 Code can't connect. Fix overrides.tsv, then restart Switchblade" }
+    if st.overrides.read_failed { return "Fix overrides.tsv, then restart Switchblade. Its settings can't be read, so T3 Code can't connect" }
     let bad = if st.live.http.t3.grant_blocked { T3_GRANT_FILE } else if st.live.http.t3.revokes_blocked { T3_REVOKE_FILE } else { "" }
     if bad.len() > 0 {
-        return "Couldn't read $bad in Switchblade's config folder. Revoke Switchblade in T3 Code → Settings → Sharing & access, delete that file, then restart Switchblade"
+        return "$T3_DO_REVOKE, under Settings → Sharing & access. Then delete $bad in Switchblade's config folder and restart Switchblade. That file can't be read"
     }
     // The stored sign-in may be the only copy of the last one, so a new one can't replace it yet.
     if app_t3_revoke_unsaved(st) { app_t3_save_revokes(mut st) }
@@ -79,13 +79,13 @@ priv fn app_t3_connect_refusal(mut st: LauncherState) -> str needs { Store } {
 /// What a disconnect left for the user to do, or "" when it is complete.
 priv fn app_t3_disconnect_notice(st: LauncherState, end: T3RevokeEnd, saved: bool) -> str {
     let access = "T3 Code → Settings → Sharing & access"
-    let msg = if !saved { "Revoke Switchblade in $access. Disconnected for now, but this couldn't be saved, so T3 Code may be back after a restart" }
-        else if st.live.http.t3.grant_blocked { "Revoke Switchblade in $access. Then delete $T3_GRANT_FILE, which couldn't be read. T3 Code is only disconnected here" }
+    let msg = if !saved { "$T3_DO_REVOKE, under Settings → Sharing & access. Disconnected for now, but this couldn't be saved, so T3 Code may be back after a restart" }
+        else if st.live.http.t3.grant_blocked { "$T3_DO_REVOKE, under Settings → Sharing & access. Then delete $T3_GRANT_FILE, which couldn't be read. T3 Code is only disconnected here" }
         else {
             match end {
                 T3RevokeEnd.Revoked | T3RevokeEnd.Cancelled => ""
-                T3RevokeEnd.Queued => if app_t3_revoke_unsaved(st) { "Revoke Switchblade in $access. T3 Code is only disconnected here, and the revoke couldn't be queued" } else { "Disconnected locally — T3 Code was unreachable; revoke will retry automatically or revoke in $access" }
-                T3RevokeEnd.Missing => "Check $access. Disconnected here, but there was no saved sign-in to revoke"
+                T3RevokeEnd.Queued => if app_t3_revoke_unsaved(st) { "$T3_DO_REVOKE, under Settings → Sharing & access. T3 Code is only disconnected here, and the revoke couldn't be queued" } else { "Disconnected locally — T3 Code was unreachable; revoke will retry automatically or revoke in $access" }
+                T3RevokeEnd.Missing => "$T3_DO_CHECK, under Settings. Disconnected here, but there was no saved sign-in to revoke"
             }
         }
     if end is T3RevokeEnd.Cancelled || (!st.live.http.t3.ledger_blocked && st.live.http.t3.rows.len() == 0) { return msg }
