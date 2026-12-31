@@ -516,7 +516,7 @@ priv fn chat_emit_error_card(mut vs: LauncherViewState, chat: ChatState, vp_top:
     }
     view_ink_text(
         mut vs, msg_r.offset(0.0, body_h),
-        vp_clip, "Press ↵ to retry", TYPE_CHIP, 0, 0, Ink.Faint, State.Rest,
+        vp_clip, if chat.error_hint.len() > 0 { chat.error_hint } else { "Press ↵ to retry" }, TYPE_CHIP, 0, 0, Ink.Faint, State.Rest,
     )
 }
 
