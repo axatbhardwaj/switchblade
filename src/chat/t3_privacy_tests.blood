@@ -17,6 +17,18 @@ priv fn t3t_has_uuid(s: str) -> bool {
     false
 }
 
+/// True when the at sign at `at` sits in an email address.
+priv fn t3t_is_email_at(s: str, at: u64) -> bool {
+    if !std.text.is_ascii_alnum(s.byte(at - 1)) || at + 1 >= s.len() || !std.text.is_ascii_alnum(s.byte(at + 1)) { return false }
+    let i = at + 1
+    let dot = false
+    while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '-' || s.byte(i) == '.') {
+        if s.byte(i) == '.' && i + 1 < s.len() && std.text.is_ascii_alnum(s.byte(i + 1)) { dot = true }
+        i = i + 1
+    }
+    dot && !s[(at + 1)..i].ends_with(".example")
+}
+
 /// Why `text` may not be committed, or "" when it is clean.
 priv fn t3t_private_data(text: str) -> str {
     if t3t_has_uuid(text) { return "uuid" }
@@ -36,6 +48,15 @@ priv fn t3t_private_data(text: str) -> str {
         }
     }
     if text.contains("t3-${"thread://"}") { return "private thread" }
+    for i in 1..text.len() { if text.byte(i) == '@' && t3t_is_email_at(text, i) { return "email" } }
+    if text.contains("eyJ${"hbGci"}") { return "token" }
+    let b: u64 = 0
+    while find_sub_from(text, "Bearer ", b) is .Some(at) {
+        b = at + 7
+        let n: u64 = 0
+        while b + n < text.len() && (std.text.is_ascii_alnum(text.byte(b + n)) || text.byte(b + n) == '-' || text.byte(b + n) == '_') { n = n + 1 }
+        if n >= 16 && !text[b..(b + n)].starts_with("synthetic") { return "token" }
+    }
     ""
 }
 
@@ -44,7 +65,10 @@ test "the private data check catches each kind of leak" {
     assert t3t_private_data("run $hex-1111-4222-8333-${hex}4444 end") == "uuid"
     assert t3t_private_data("${T3_LINK_PREFIX}abc123/thread") == "thread link"
     assert t3t_private_data("/home${"/someone/.config"}") == "home path"
-    assert t3t_private_data("${T3_LINK_PREFIX}example-env/example-thread /home/demo") == ""
+    assert t3t_private_data("mail jane${"@"}corp.net now") == "email"
+    assert t3t_private_data("key eyJ${"hbGciOiJIUzI1NiJ9"}") == "token"
+    assert t3t_private_data("Bearer ${"9f8e7d6c5b4a39281706"}") == "token"
+    assert t3t_private_data("${T3_LINK_PREFIX}example-env/example-thread /home/demo Bearer synthetic-token") == ""
 }
 
 test "T3 Code sources and fixtures hold only synthetic data" {
