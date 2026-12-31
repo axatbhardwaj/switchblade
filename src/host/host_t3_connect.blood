@@ -1,0 +1,51 @@
+/// The Connect and Disconnect T3 Code commands. They only leave a request, which the next tick runs with
+/// file access.
+namespace switchblade
+
+/// Root command. Deep links can't reach it (`DeepLinkPolicy.Deny`).
+priv fn app_t3_connect(mut st: LauncherState, now_ns: u64) {
+    if !st.platform.is_linux() {
+        app_set_toast(mut st, st.platform.unavailable(), now_ns)
+    } else if !st.is_live() {
+        app_t3_demo_connect(mut st)
+        app_set_toast(mut st, "Connected to T3 Code", now_ns)
+    } else if st.live.http.t3.conn is T3Conn.Ready && st.overrides.t3_enabled {
+        app_set_toast(mut st, "T3 Code is already connected", now_ns)
+    } else if st.live.http.t3.conn is T3Conn.Disconnecting {
+        app_set_toast(mut st, "Still disconnecting from T3 Code", now_ns)
+    } else if st.live.http.t3.conn is T3Conn.Offline && st.overrides.t3_enabled {
+        st.live.t3.probe = true
+        app_set_toast(mut st, "Trying T3 Code again…", now_ns)
+    } else {
+        st.live.t3.request = T3Request.Connect
+    }
+}
+
+priv fn app_t3_disconnect(mut st: LauncherState, now_ns: u64) {
+    if !st.overrides.t3_enabled {
+        app_set_toast(mut st, "T3 Code isn't connected", now_ns)
+    } else if !st.is_live() {
+        st.overrides.t3_enabled = false
+        app_ai_reset_t3_chats(mut st)
+        app_set_toast(mut st, "Disconnected from T3 Code", now_ns)
+    } else {
+        st.live.t3.request = T3Request.Disconnect
+        app_set_toast(mut st, "Disconnecting from T3 Code…", now_ns)
+    }
+}
+
+priv fn app_t3_start_connect(mut st: LauncherState, host: HostHandle, clock: T3Clock) needs { AppServices, std.sys.Fs } {
+    if !t3_prepare_dir(st.home) {
+        app_set_toast(mut st, "Couldn't make the Switchblade config folder private", clock.ns)
+        return ()
+    }
+    let grant_id = t3_random_id()
+    let flow = if grant_id.len() > 0 { T3OAuth.start(host, T3_AUTH_TIMEOUT_MS) } else { Option<T3OAuthFlow>.None }
+    match flow {
+        .None => app_set_toast(mut st, "Couldn't start T3 Code sign-in", clock.ns)
+        .Some(f) => {
+            let effs = t3_net_connect(mut st.live.http.t3, f, grant_id)
+            app_t3_run_effects(mut st, host, move effs, clock)
+        }
+    }
+}
