@@ -165,13 +165,14 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
         T3Act.SigningIn => {
             if aside || !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return [] }
             let turns = st.chat.turns.len()
+            let sid = ChatState.session_id(st.chat)
             let failed = st.chat.phase is ChatPhase.Failed
             for _ in 0..2 {
                 app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
                 app_t3_tick(mut st, host, now)
                 if failed && !(st.live.http.t3.conn is T3Conn.Authorizing) { bad.push("Return didn't start the sign-in") }
             }
-            if st.chat.turns.len() != turns || !(st.chat.backend is AiBackend.T3Code) { bad.push("signing in changed the conversation") }
+            if st.chat.turns.len() != turns || ChatState.session_id(st.chat) != sid { bad.push("signing in changed the conversation") }
         }
         T3Act.Offline => {
             for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
