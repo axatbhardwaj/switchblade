@@ -169,6 +169,7 @@ test "plugin.host.validate_wasm rejects bad headers and accepts valid minimal mo
 
 priv layer Store.ExtLogsTest: Store needs { std.sys.Fs } {
     fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_config(home: str, name: str) -> ConfigRead { host_read_config(home, name) }
     fn read_private(path: str) -> str {
         match store_read_private_checked(path) {
             ConfigRead.Text { text } => text
