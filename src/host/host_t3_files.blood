@@ -79,13 +79,13 @@ priv fn app_t3_connect_refusal(mut st: LauncherState) -> str needs { Store } {
 /// What a disconnect left for the user to do, or "" when it is complete.
 priv fn app_t3_disconnect_notice(st: LauncherState, end: T3RevokeEnd, saved: bool) -> str {
     let access = "T3 Code → Settings → Sharing & access"
-    let msg = if !saved { "Disconnected for now — this couldn't be saved, so T3 Code may be back after a restart. Revoke it in $access" }
-        else if st.live.http.t3.grant_blocked { "Disconnected locally — couldn't read $T3_GRANT_FILE. Revoke Switchblade in $access, then delete that file" }
+    let msg = if !saved { "Revoke Switchblade in $access. Disconnected for now, but this couldn't be saved, so T3 Code may be back after a restart" }
+        else if st.live.http.t3.grant_blocked { "Revoke Switchblade in $access. Then delete $T3_GRANT_FILE, which couldn't be read. T3 Code is only disconnected here" }
         else {
             match end {
                 T3RevokeEnd.Revoked | T3RevokeEnd.Cancelled => ""
-                T3RevokeEnd.Queued => if app_t3_revoke_unsaved(st) { "Disconnected locally — couldn't queue the revoke. Revoke it in $access" } else { "Disconnected locally — T3 Code was unreachable; revoke will retry automatically or revoke in $access" }
-                T3RevokeEnd.Missing => "Disconnected locally — no saved sign-in to revoke. Check $access"
+                T3RevokeEnd.Queued => if app_t3_revoke_unsaved(st) { "Revoke Switchblade in $access. T3 Code is only disconnected here, and the revoke couldn't be queued" } else { "Disconnected locally — T3 Code was unreachable; revoke will retry automatically or revoke in $access" }
+                T3RevokeEnd.Missing => "Check $access. Disconnected here, but there was no saved sign-in to revoke"
             }
         }
     if end is T3RevokeEnd.Cancelled || (!st.live.http.t3.ledger_blocked && st.live.http.t3.rows.len() == 0) { return msg }
