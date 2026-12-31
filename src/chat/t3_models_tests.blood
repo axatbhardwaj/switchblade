@@ -70,5 +70,5 @@ test "a T3 Code model id with spaces survives a restart, and an OpenCode one is 
     o.ai_model = "example/open model"
     let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(o))
     assert back.t3_model == "claude-second/Example Model 2#high" && back.ai_model == ""
-    for bad in ["claude-second/a\tb", "/x y", "x y/", " "] { assert !model_ref_ok(bad, true) }
+    for bad in ["claude-second/a\tb", "/x y", "x y/", " "] { assert !t3_model_ref_ok(bad) }
 }
