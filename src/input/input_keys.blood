@@ -292,8 +292,7 @@ priv fn app_try_cmd_chord(mut st: LauncherState, mut vs: LauncherViewState, host
     } else if m.only_cmd() && key == 'm' && st.mode is ViewMode.Chat && st.chat.result_title.len() == 0 {
         app_chat_picker_open(mut st)
     } else if !m.shift && key == 'n' && st.mode is ViewMode.Chat {
-        app_t3_dismiss_uncertain(mut st, host, now_ns)
-        app_chat_new_thread(mut st, host, now_ns)
+        app_t3_new_thread(mut st, host, now_ns)
     } else if m.only_cmd() && st.mode is ViewMode.Root && (key == ']' || key == '[' || ((key == KEY_RIGHT || key == KEY_LEFT) && st.query.len() == 0)) {
         st.panel.glass = GlassSlots.step(st.panel.glass_slots, st.panel.glass, key == ']' || key == KEY_RIGHT)
         host_sync_glass(host, st.panel.glass, st.panel.glass_slots)
