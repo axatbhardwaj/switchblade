@@ -72,7 +72,11 @@ priv fn app_t3_run_effects(mut st: LauncherState, host: HostHandle, move effs: V
         for eff in move batch {
             match eff {
                 T3Effect.SaveLedger => app_t3_save_ledger(mut st)
-                T3Effect.SaveGrant => app_t3_save_grant(mut st)
+                T3Effect.DropGrant => app_t3_drop_grant(mut st)
+                T3Effect.StoreFresh => {
+                    let more = t3_net_on_stored(mut st.live.http.t3, app_t3_store_fresh(st), clock)
+                    queue.append_move(move more)
+                }
                 T3Effect.SaveRevokes => app_t3_save_revokes(mut st)
                 T3Effect.Cancel { wire_id } => app_t3_cancel_wire(mut st.live.http, host, wire_id)
                 T3Effect.Send { wire_id, spec, body, guarded } => {
