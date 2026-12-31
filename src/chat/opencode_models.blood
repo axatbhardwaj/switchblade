@@ -66,7 +66,16 @@ pub struct OcServerStatus {
     pub default_model_name: str = ""
     pub default_model_free: bool = false
     pub models: Vec<OcModelInfo> = []
+    /// Who answers, for labels; "" is OpenCode.
+    pub backend_name: str = ""
+    /// Models the server says it left out of `models`.
+    pub omitted_models: u64 = 0
+    /// A thread from an earlier chat may still be running and can be opened from a blank one.
+    pub has_earlier_run: bool = false
 }
+
+/// The name to show for the server behind a chat.
+pub fn OcServerStatus.display_name(s: OcServerStatus) -> str { if s.backend_name.len() > 0 { s.backend_name.clone() } else { "OpenCode" } }
 
 /// Format `providerID/id` or `providerID/id#variant`.
 pub fn OcModelInfo.ref_str(m: OcModelInfo, variant: str) -> str {
@@ -279,11 +288,11 @@ priv fn oc_build_model_choices(status: OcServerStatus, query: str) -> Vec<OcMode
     } else if status.default_model.len() > 0 {
         status.default_model.clone()
     } else {
-        "Use OpenCode's default"
+        "Use ${status.display_name()}'s default"
     }
     let def_row = OcModelChoice {
         ref_str: "",
-        title: "Server default",
+        title: if status.backend_name.len() > 0 { "Fastest available" } else { "Server default" },
         subtitle: def_sub,
         free: status.default_model_free,
         is_default: true,
