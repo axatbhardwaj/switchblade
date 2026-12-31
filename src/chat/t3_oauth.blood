@@ -51,6 +51,8 @@ pub struct T3Row {
     pub created_s: i64 = 0
     /// The conversation that owns the row in this process; "" for a row left by an earlier one. Not stored.
     pub sid: str = ""
+    /// Known only while running: someone else uses this thread too.
+    pub shared: bool = false
 }
 
 pub fn T3Grant.is_set(g: T3Grant) -> bool { g.access_token.len() > 0 }
