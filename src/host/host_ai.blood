@@ -65,6 +65,7 @@ priv fn app_ai_sync_server(mut st: LauncherState) {
         return ()
     }
     st.chat.server = t3_server_status(st.live.http.t3)
+    st.chat.server.unusable = app_t3_unusable(st)
     st.chat.configured_model = st.overrides.t3_model.clone()
     if st.chat.picker.open {
         // A fresh list can reorder the rows. The highlighted model stays the highlighted one.
