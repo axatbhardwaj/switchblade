@@ -485,6 +485,8 @@ priv fn app_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: H
         }
     }
     if !st.overlay.actions.open && !(m.only_cmd() && key == 'q') && !mac_close && app_quicklinks_editor_key(mut st, mut vs, host, key, m, now_ns) { return () }
+    // Holding New Thread or Open in T3 Code does it once. The next one could cost a draft or another chat.
+    if is_repeat && m.only_cmd() && (key == 'n' || key == 'j') && st.mode is ViewMode.Chat && st.chat.backend is AiBackend.T3Code { return () }
     if app_try_global_chord(mut st, mut vs, host, key, m, now_ns) {
         return ()
     }
