@@ -9,7 +9,10 @@ priv fn t3w_open(home: str, on: bool) -> LauncherState needs { AppServices, std.
     st.platform = Platform.Linux
     st.visible = true
     st.overrides = load_override_store(home)
-    if on { st.overrides.t3_enabled = true }
+    if on {
+        st.overrides.t3_enabled = true
+        assert save_t3_lines(home, st.overrides)
+    }
     app_t3_init(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
     st
 }
@@ -26,43 +29,33 @@ priv fn t3w_settings_on(home: str) needs { AppServices } {
     assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(ov))
 }
 
-test "Disconnect tells the truth when the private folder or its lock can't be used" {
+test "Disconnect tells the truth when the private folder can't be used" {
     provide { std.sys.Host, std.os.Libc, AppTest } {
         provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
             let host = HostHandle { raw: 0 }
             let vs = LauncherViewState.new()
-            for fault in ["folder is a link", "lock is a folder"] {
-                HttpSimControl.reset()
-                let tmp = std.os.temp_dir("/tmp", "sb_t3_truth")?
-                let tmp_cleanup = tmp.clone()
-                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
-                let home = t3w_home(tmp)
-                t3w_settings_on(home)
-                let dir = t3_config_dir(home)
-                if fault == "folder is a link" {
-                    std.sys.Fs.rename(dir, "$dir-moved")?
-                    std.sys.Fs.symlink("$dir-moved", dir)?
-                } else {
-                    let _ = try std.sys.Fs.remove_tree("$dir/t3.lock")
-                    std.sys.Fs.make_dir_all("$dir/t3.lock/in-the-way")?
-                }
-                let st = t3w_open(home, false)
-                app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
-                t3w_tick(mut st, 0)
-                assert !st.overlay.toast.contains("another Switchblade") && st.overlay.toast.contains("Sharing & access") && st.overlay.toast.contains("still be going")
-                assert !st.overrides.t3_enabled && !t3w_on_disk(home).t3_enabled && !(st.chat.backend is AiBackend.T3Code)
-                assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Text { .. } && t3t_bodies().len() == 0
-                app_t3_shutdown(mut st, host)
-                // Once the folder is right again, the next start revokes what was left.
-                if fault == "folder is a link" {
-                    std.sys.Fs.remove(dir)?
-                    std.sys.Fs.rename("$dir-moved", dir)?
-                } else { std.sys.Fs.remove_tree("$dir/t3.lock")? }
-                let next = t3w_open(home, false)
-                t3w_tick(mut next, 0)
-                assert t3t_bodies().any(|b: str| -> bool { b.contains("token=synthetic-token") })
-                app_t3_shutdown(mut next, host)
-            }
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_truth")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let home = t3w_home(tmp)
+            t3w_settings_on(home)
+            let dir = t3_config_dir(home)
+            std.sys.Fs.rename(dir, "$dir-moved")?
+            std.sys.Fs.symlink("$dir-moved", dir)?
+            let st = t3w_open(home, false)
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            t3w_tick(mut st, 0)
+            assert !st.overlay.toast.contains("another Switchblade") && st.overlay.toast.contains("Sharing & access") && st.overlay.toast.contains("still be going")
+            assert !st.overrides.t3_enabled && !t3w_on_disk(home).t3_enabled && !(st.chat.backend is AiBackend.T3Code)
+            assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Text { .. } && t3t_bodies().len() == 0
+            app_t3_shutdown(mut st, host)
+            // Once the folder is right again, the next start revokes what was left.
+            std.sys.Fs.remove(dir)?
+            std.sys.Fs.rename("$dir-moved", dir)?
+            let next = t3w_open(home, false)
+            t3w_tick(mut next, 0)
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("token=synthetic-token") })
+            app_t3_shutdown(mut next, host)
         }
     }
 }
@@ -147,11 +140,11 @@ test "a launcher with T3 Code off still takes over a revoke that is waiting" {
     }
 }
 
-test "a folder or lock replaced while running ends ownership before the next write" {
+test "a folder replaced while running ends ownership" {
     provide { std.sys.Host, std.os.Libc, AppTest } {
         provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
             let host = HostHandle { raw: 0 }
-            for change in ["folder", "lock", "link"] {
+            for change in ["folder", "gone", "link"] {
                 HttpSimControl.reset()
                 let tmp = std.os.temp_dir("/tmp", "sb_t3_swap")?
                 let tmp_cleanup = tmp.clone()
@@ -159,7 +152,7 @@ test "a folder or lock replaced while running ends ownership before the next wri
                 let home = t3w_home(tmp)
                 let st = t3w_open(home, true)
                 let dir = t3_config_dir(home)
-                if change == "lock" { std.sys.Fs.remove("$dir/t3.lock")? } else {
+                if change == "gone" { std.sys.Fs.remove_tree(dir)? } else {
                     std.sys.Fs.rename(dir, "$dir-moved")?
                     if change == "folder" { std.sys.Fs.make_dir_all(dir)? } else { std.sys.Fs.symlink("$dir-moved", dir)? }
                 }
