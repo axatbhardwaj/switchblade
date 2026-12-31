@@ -72,6 +72,8 @@ pub struct OcServerStatus {
     pub omitted_models: u64 = 0
     /// A thread from an earlier chat may still be running and can be opened from a blank one.
     pub has_earlier_run: bool = false
+    /// Why the backend can't be used at all here, for a blank chat; "" when it can.
+    pub unusable: str = ""
 }
 
 /// The name to show for the server behind a chat.
