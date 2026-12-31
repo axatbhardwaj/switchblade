@@ -36,13 +36,13 @@ priv fn app_t3_load_files(mut st: LauncherState) -> Option<T3Grant> needs { std.
 }
 
 priv fn app_t3_save_ledger(mut st: LauncherState) needs { Store } {
-    let saved = !st.live.http.t3.ledger_blocked && t3_write_file(st.home, T3_LEDGER_FILE, t3_ledger_encode(st.live.http.t3.rows))
+    let saved = st.live.t3.refusal.len() == 0 && !st.live.http.t3.ledger_blocked && t3_write_file(st.home, T3_LEDGER_FILE, t3_ledger_encode(st.live.http.t3.rows))
     st.live.http.t3.ledger_dirty = !saved
 }
 
 priv fn app_t3_save_revokes(mut st: LauncherState) needs { Store } {
     let text = if st.live.http.t3.revokes.len() > 0 { t3_revokes_encode(st.live.http.t3.revokes) } else { "" }
-    st.live.http.t3.revokes_dirty = st.live.http.t3.revokes_blocked || !t3_write_file(st.home, T3_REVOKE_FILE, text)
+    st.live.http.t3.revokes_dirty = st.live.t3.refusal.len() > 0 || st.live.http.t3.revokes_blocked || !t3_write_file(st.home, T3_REVOKE_FILE, text)
 }
 
 /// A credential still has to be revoked and isn't in the queue on disk.
@@ -52,7 +52,7 @@ priv fn app_t3_revoke_unsaved(st: LauncherState) -> bool { st.live.http.t3.revok
 /// grant is the only copy that can still be revoked.
 priv fn app_t3_save_grant(mut st: LauncherState) needs { Store } {
     let set = st.live.http.t3.grant.is_set()
-    if st.live.http.t3.grant_blocked || (!set && app_t3_revoke_unsaved(st)) { return () }
+    if st.live.t3.refusal.len() > 0 || st.live.http.t3.grant_blocked || (!set && app_t3_revoke_unsaved(st)) { return () }
     if !t3_write_file(st.home, T3_GRANT_FILE, if set { t3_grant_encode(st.live.http.t3.grant) } else { "" }) {
         st.live.http.t3.events.push(T3Event.Notice { msg: if set { "Couldn't save the T3 Code sign-in — it lasts until Switchblade quits" } else { "Couldn't remove the saved T3 Code sign-in" } })
     }
