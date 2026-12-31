@@ -127,6 +127,8 @@ pub enum T3WireKind {
     Unsettle,
     Register,
     Token,
+    /// A token exchange whose sign-in was given up. Its reply is read only to revoke what it issued.
+    StrayToken,
     Revoke,
     RevokeQueued,
 }
