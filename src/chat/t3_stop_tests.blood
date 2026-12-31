@@ -408,3 +408,38 @@ test "New Thread after the server dropped doesn't forget a run that may still be
     let _ = t3_net_detach(mut s, T3T_SID, true, t3t_at(90_000))
     assert s.ops.len() == 0 && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Active && s.rows[0].run_id == "run-1"
 }
+
+test "a sign-in still finishing can't undo a disconnect" {
+    for grant in [false, true] {
+        let s = if grant { t3t_ready() } else { T3NetState {} }
+        s.conn = T3Conn.AuthRequired
+        t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
+        let token = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))
+        assert token.len() == 1
+        let effs = t3_net_disconnect(mut s, t3t_at(20))
+        assert effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == token[0].0 })
+        for (w, _) in t3t_sends(effs) { let _ = t3_net_on_http(mut s, w, t3t_http(200, "", ""), t3t_at(25)) }
+        let _ = t3_net_on_http(mut s, token[0].0, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-late\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", ""), t3t_at(30))
+        assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.auth is .None
+        assert !s.events.any(|e: T3Event| -> bool { e is T3Event.Connected })
+    }
+}
+
+test "a sign-in that expires during an outage asks to reconnect" {
+    let s = t3t_ready()
+    s.conn = T3Conn.Offline
+    s.grant.expires_at_s = t3t_at(1_000).s
+    let _ = t3_net_tick(mut s, t3t_at(0))
+    assert s.conn == T3Conn.Offline
+    let _ = t3_net_tick(mut s, t3t_at(1_000))
+    assert s.conn == T3Conn.AuthRequired
+}
+
+test "an idle answer about some other run doesn't count as our stop" {
+    for (run, stopped) in [("null", true), ("\"run-1\"", true), ("\"run-7\"", false)] {
+        let s = t3t_ready()
+        let intr = t3t_interrupting(mut s)
+        let _ = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":$run,\"status\":\"no_active_run\"}", 1_010)
+        assert t3t_has_stopped(s) == stopped && t3t_is_uncertain(s) == !stopped
+    }
+}
