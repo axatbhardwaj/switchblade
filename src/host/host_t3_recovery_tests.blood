@@ -421,3 +421,25 @@ test "opening an AI Command result elsewhere still stops the chat set aside unde
         }
     }
 }
+
+test "a question refused after an answer is still asked by Return" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-1", "completed"))
+            t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"Because\"}]}")
+            let nonce = st.live.http.t3.nonce.clone()
+            st.live.http.t3.nonce = ""
+            app_chat_submit(mut st, host, "And then?", now)
+            assert st.chat.phase == ChatPhase.Failed && st.chat.error_hint == ""
+            st.live.http.t3.nonce = nonce
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("t3_thread_send") && b.contains("And then?") })
+        }
+    }
+}
