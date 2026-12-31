@@ -82,7 +82,7 @@ priv fn app_t3_disconnect_notice(st: LauncherState, end: T3RevokeEnd, saved: boo
                 T3RevokeEnd.Missing => "Disconnected locally — no saved sign-in to revoke. Check $access"
             }
         }
-    if !st.live.http.t3.ledger_blocked || end is T3RevokeEnd.Cancelled { return msg }
-    let runs = "Couldn't read $T3_LEDGER_FILE, so check T3 Code for runs that are still going"
+    if end is T3RevokeEnd.Cancelled || (!st.live.http.t3.ledger_blocked && st.live.http.t3.rows.len() == 0) { return msg }
+    let runs = if st.live.http.t3.ledger_blocked { "Couldn't read $T3_LEDGER_FILE, so check T3 Code for runs that are still going" } else { "Some runs may still be going there. Check T3 Code" }
     if msg.len() > 0 { "$msg. $runs" } else { "Disconnected from T3 Code. $runs" }
 }
