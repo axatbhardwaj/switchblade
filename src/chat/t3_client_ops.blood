@@ -206,10 +206,20 @@ priv fn t3_begin_stop(mut s: T3NetState, mut op: T3Op, note: str, now: T3Clock, 
     op.retry_at_ns = 0
 }
 
+/// The two minutes of work, or the ten for an approval, are used up.
+@budget(max_heap_allocs: 0)
+priv fn t3_out_of_time(op: T3Op, now: T3Clock) -> bool {
+    match op.phase {
+        T3Phase.Launching | T3Phase.Sending | T3Phase.Running => now.ns >= op.started_ns + T3_ACTIVE_BUDGET_NS
+        T3Phase.NeedsApproval => now.ns >= op.approval_ns + T3_APPROVAL_BUDGET_NS
+        T3Phase.Reading | T3Phase.Stopping | T3Phase.Idle | T3Phase.Uncertain => false
+    }
+}
+
 priv fn t3_check_deadlines(mut s: T3NetState, mut op: T3Op, detached: bool, now: T3Clock, mut out: Vec<T3Effect>) {
     match op.phase {
-        T3Phase.Launching | T3Phase.Sending | T3Phase.Running => if now.ns >= op.started_ns + T3_ACTIVE_BUDGET_NS { t3_begin_stop(mut s, mut op, T3_NOTE_TIMEOUT, now, mut out) }
-        T3Phase.NeedsApproval => if now.ns >= op.approval_ns + T3_APPROVAL_BUDGET_NS { t3_begin_stop(mut s, mut op, T3_NOTE_APPROVAL, now, mut out) }
+        T3Phase.Launching | T3Phase.Sending | T3Phase.Running => if t3_out_of_time(op, now) { t3_begin_stop(mut s, mut op, T3_NOTE_TIMEOUT, now, mut out) }
+        T3Phase.NeedsApproval => if t3_out_of_time(op, now) { t3_begin_stop(mut s, mut op, T3_NOTE_APPROVAL, now, mut out) }
         T3Phase.Stopping => if op.stop_ns > 0 {
             let no_ack = !op.acked && !op.lost && now.ns >= op.stop_ns + T3_ACK_BUDGET_NS
             let over = now.ns >= op.stop_ns + T3_STOP_BUDGET_NS
@@ -278,7 +288,7 @@ priv fn t3_drive(mut s: T3NetState, mut op: T3Op, detached: bool, now: T3Clock, 
             // Run-scoped on purpose: a `stop` flag would end whatever else runs on the thread.
             else { t3_send(mut s, mut op, T3WireKind.Interrupt, "t3_thread_interrupt", "{${t3_run_args(op)}}", mut out) }
         } else if op.lost { t3_resolve_launch(mut s, mut op, mut out) }
-        T3Phase.Idle => if detached { t3_file_away(mut s, mut op, mut out) }
+        T3Phase.Idle => if detached { t3_file_away(mut s, mut op, now, mut out) }
         T3Phase.Uncertain => ()
     }
 }
@@ -343,7 +353,7 @@ priv fn t3_step(mut s: T3NetState, mut op: T3Op, kind: T3WireKind, reply: T3Repl
         T3WireKind.Lookup => t3_on_lookup(mut s, mut op, reply, detached, now, mut out)
         T3WireKind.FindRun => t3_on_find_run(mut s, mut op, reply, detached, now, mut out)
         T3WireKind.Interrupt => t3_on_interrupt(mut s, mut op, reply, detached, now, mut out)
-        T3WireKind.Sole => t3_on_sole(mut s, mut op, reply, mut out)
+        T3WireKind.Sole => t3_on_sole(mut s, mut op, reply, now, mut out)
         T3WireKind.Settle => {
             if reply is T3Reply.Data { .. } { t3_drop_row(mut s, op.sid, "", mut out) } else { t3_orphan_row(mut s.rows, op.sid) }
             op.done = true
