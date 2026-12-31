@@ -534,6 +534,9 @@ priv fn app_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ()
     } else if key == KEY_ESCAPE {
         app_handle_escape(mut st, mut vs, host, now_ns)
+    } else if is_repeat && key == KEY_RETURN && st.mode is ViewMode.Chat && st.chat.backend is AiBackend.T3Code {
+        // A held Return is one press, never the second one that repeats a question.
+        ()
     } else if key == KEY_BACKSPACE && !(m.cmd && st.mode is ViewMode.Timers && st.query.len() == 0 && !is_repeat) {
         app_handle_backspace(mut st, mut vs, host, m, is_repeat, now_ns)
     } else {
