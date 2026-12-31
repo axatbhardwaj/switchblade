@@ -24,6 +24,8 @@ priv fn store_read_private_checked(path: str) -> ConfigRead needs { std.sys.Fs }
 /// Config writes, atomic 0600 private-file writes, and file unlinks backing persistence helpers.
 pub service Store {
     fn write_config(home: str, name: str, text: str) -> bool
+    /// Read a config file the user may edit. Follows a link, like `write_config` does.
+    fn read_config(home: str, name: str) -> ConfigRead
     fn read_private(path: str) -> str
     /// Read a private regular file up to 16 MiB, distinguishing missing files from read/UTF-8/size errors.
     fn read_private_checked(path: str) -> ConfigRead
@@ -46,6 +48,7 @@ pub layer Store.Live: Store needs { std.sys.Fs, switchblade_host.DesktopHost } {
         store_write_private_live(target, text)
     }
 
+    fn read_config(home: str, name: str) -> ConfigRead { host_read_config(home, name) }
     fn read_private(path: str) -> str {
         match store_read_private_checked(path) {
             ConfigRead.Text { text } => text
@@ -78,6 +81,7 @@ pub layer Store.None: Store {
         true
     }
 
+    fn read_config(home: str, name: str) -> ConfigRead { let _ = home; let _ = name; ConfigRead.Missing }
     fn read_private(path: str) -> str {
         let _ = path
         ""
