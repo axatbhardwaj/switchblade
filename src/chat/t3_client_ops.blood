@@ -458,8 +458,9 @@ priv fn t3_on_interrupt(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detache
             let mine = json_str(value, "threadId") == op.thread_id
             let same_run = json_str(value, "runId") == op.run_id
             if mine && status == "no_active_run" { t3_stopped(mut s, mut op, mut out) }
+            // A cancelled run may have been promoted into another one; the confirming wait tells.
+            else if mine && same_run && (status == "interrupt_requested" || status == "cancelled") { op.interrupted = true }
             else if mine && same_run && t3_is_terminal(status) { t3_stopped(mut s, mut op, mut out) }
-            else if mine && same_run && status == "interrupt_requested" { op.interrupted = true }
             else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         }
         T3Reply.Failure { .. } => t3_mark_uncertain(mut s, mut op, detached, mut out)
