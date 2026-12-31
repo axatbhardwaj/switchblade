@@ -438,13 +438,15 @@ test "connect signs in once through the browser and disconnect hands Ask AI back
             assert t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Text { text } && t3_grant_decode(text) is .Some(g) && g.access_token == "token-new"
             let (starts, cancels) = T3OAuthSimControl.counts()
             assert starts == 1 && cancels == 1
-            // A new process reads the same grant.
+            // A new process reads the same grant, once the old one is gone.
+            app_t3_shutdown(mut st, host)
             let next = test_launcher(ViewMode.Root, false)
             next.home = st.home.clone()
             next.platform = Platform.Linux
             next.overrides = load_override_store(st.home)
             app_t3_init(mut next, host, std.sys.Clock.now())
             assert next.live.http.t3.conn == T3Conn.Ready && next.chat.backend == AiBackend.T3Code
+            app_t3_shutdown(mut next, host)
             // Offline disconnect: off at once, credential queued for a later revoke.
             st.live.http.t3.conn = T3Conn.Offline
             app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
