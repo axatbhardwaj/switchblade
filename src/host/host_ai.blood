@@ -17,8 +17,8 @@ priv fn app_ai_bind_chat(mut st: LauncherState, backend: AiBackend) {
     match backend {
         AiBackend.T3Code => {
             if st.chat.run_sid.len() == 0 { st.chat.run_sid = st.live.http.t3.alloc_sid() }
-            // Highlighted text is never attached to a T3 Code conversation.
-            if !st.chat.ctx.from_clipboard { st.chat.ctx = ContextAttachment.empty() }
+            // Nothing staged for the other backend comes along, highlighted or copied.
+            st.chat.ctx = ContextAttachment.empty()
         }
         AiBackend.OpenCode => st.chat.run_sid = ""
     }
@@ -73,11 +73,25 @@ priv fn app_ai_sync_command(mut st: LauncherState) {
     for i in 0..st.catalog.cmds.len() { if st.catalog.cmds[i].action is SystemAction.OpenChat { st.catalog.cmds[i].subtitle = subtitle.clone() } }
 }
 
-/// Check before leaving Root or clearing a draft. T3 Code conversations can't take files or screenshots yet.
+/// The backend the next question goes to: the open conversation's own, or a new one's.
+priv fn app_ai_next_backend(st: LauncherState) -> AiBackend {
+    if app_ai_result_open(st) { AiBackend.OpenCode } else if app_ai_chat_is_blank(st) { app_ai_new_backend(st) } else { st.chat.backend }
+}
+
+priv fn app_ai_next_name(st: LauncherState) -> str { if app_ai_next_backend(st) is AiBackend.T3Code { "T3 Code" } else { "OpenCode" } }
+
+/// Root's Ask AI fallback row says who will answer.
+priv fn app_ai_label_fallback(mut st: LauncherState) {
+    let name = app_ai_next_name(st)
+    for i in 0..st.rows.len() { if st.rows[i].ask_prompt.len() > 0 { st.rows[i].subtitle = name.clone() } }
+}
+
+/// Check before leaving Root or clearing a draft. T3 Code conversations can't take files or screenshots yet,
+/// and a question asked from Root never carries a clip staged earlier, since its chip isn't on screen.
 priv fn app_ai_accepts_ask(mut st: LauncherState, now_ns: u64) -> bool {
-    if st.chat.attachments.len() == 0 || app_ai_result_open(st) { return true }
-    let backend = if app_ai_chat_is_blank(st) { app_ai_new_backend(st) } else { st.chat.backend }
-    if !(backend is AiBackend.T3Code) { return true }
+    if !(app_ai_next_backend(st) is AiBackend.T3Code) { return true }
+    if st.mode is ViewMode.Root { st.chat.ctx = ContextAttachment.empty() }
+    if st.chat.attachments.len() == 0 { return true }
     app_set_toast(mut st, if st.chat.session_created { "Attachments aren't supported on T3 Code yet — press ${st.platform.mod_symbol()}J to continue in T3 Code" } else { "Attachments aren't supported on T3 Code yet" }, now_ns)
     false
 }
