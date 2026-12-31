@@ -466,3 +466,15 @@ test "a found thread whose first run can't be proven stays inspectable after a r
     next.sweep_due_ns = 1
     assert t3t_sends(t3_net_tick(mut next, t3t_at(1_000_000))).len() == 0 && next.rows.len() == 1
 }
+
+test "a sweep that gives up on a thread saves that and refreshes the hint" {
+    let s = t3t_ready()
+    s.rows = [t3t_row(T3RowKind.PendingSend, T3T_GRANT_ID, "sb-lost", 10)]
+    s.sweep_due_ns = 1
+    let effs = t3_net_tick(mut s, t3t_at(10))
+    assert s.rows[0].kind == T3RowKind.Uncertain && effs.any(|e: T3Effect| -> bool { e is T3Effect.SaveLedger })
+    assert s.events.any(|e: T3Event| -> bool { e is T3Event.Status })
+    // Nothing changed the second time.
+    s.sweep_due_ns = 1
+    assert t3_net_tick(mut s, t3t_at(20)).len() == 0
+}
