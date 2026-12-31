@@ -174,7 +174,8 @@ test "connecting again waits until the last sign-out's revoke is safely stored" 
             let vs = LauncherViewState.new()
             let st = t3t_launcher(ViewMode.Root)
             st.home = resolve_store_home("/synthetic", tmp)
-            assert t3_prepare_dir(st.home) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(st.live.http.t3.grant))
+            assert app_t3_claim(mut st, host, std.sys.Clock.now()) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(st.live.http.t3.grant))
+            defer app_t3_disown(mut st)
             std.sys.Fs.make_dir_all("${t3_file_path(st.home, T3_REVOKE_FILE)}/in-the-way")?
             st.live.http.t3.conn = T3Conn.Offline
             app_t3_disconnect(mut st, std.sys.Clock.now())
