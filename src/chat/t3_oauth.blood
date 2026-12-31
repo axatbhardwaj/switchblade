@@ -243,15 +243,8 @@ priv fn t3_ledger_decode(raw: str) -> Option<Vec<T3Row>> {
 
 // --- Private files ---
 
-/// The native writer cuts paths off at 1,023 bytes, and the longest private file name has 22.
-priv const T3_DIR_MAX: u64 = 990
-
-/// The private folder, or "" when there is none that can hold the files.
-priv fn t3_config_dir(home: str) -> str {
-    let (sb_home, user_home) = oc_split_store_home(home)
-    let dir = oca_password_dir_path(sb_home, user_home)
-    if dir.len() > T3_DIR_MAX { "" } else { dir }
-}
+/// The private folder, or "" when there is no home.
+priv fn t3_config_dir(home: str) -> str { if home.len() == 0 { "" } else { host_config_dir(home) } }
 
 priv fn t3_file_path(home: str, name: str) -> str {
     let dir = t3_config_dir(home)
