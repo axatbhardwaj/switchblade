@@ -58,7 +58,6 @@ pub struct T3Scan {
     pub before: Option<u64> = .None
     /// An item of this run was seen, so an older run's item ends the scan.
     pub seen: bool = false
-    pub paged: bool = false
     pub items: Vec<T3Item> = []
 }
 
@@ -85,6 +84,8 @@ pub struct T3Op {
     pub acked: bool = false
     /// The launch's answer was lost, so its thread has to be looked up.
     pub lost: bool = false
+    /// A lookup for it failed, so an empty one proves nothing.
+    pub unsure: bool = false
     pub interrupted: bool = false
     pub pill: bool = false
     pub wire: u64 = 0
@@ -140,6 +141,15 @@ pub struct T3Wire {
     pub retried: bool = false
 }
 
+/// What became of the credential on disconnect.
+@derive(Copy, Eq)
+pub enum T3RevokeEnd {
+    Revoked,
+    Queued,
+    /// There was no readable credential left to revoke.
+    Missing,
+}
+
 pub enum T3Effect {
     /// `guarded` requests may only leave after the ledger is safely on disk.
     Send { wire_id: u64, spec: HttpSpec, body: str, guarded: bool },
@@ -160,7 +170,7 @@ pub enum T3Event {
     OpenBrowser { url: str },
     Connected,
     ConnectFailed { msg: str },
-    Disconnected { revoked: bool },
+    Disconnected { end: T3RevokeEnd },
     Notice { msg: str },
 }
 
@@ -183,6 +193,10 @@ pub struct T3NetState {
     pub rows: Vec<T3Row> = []
     /// The ledger on disk couldn't be read. Nothing may start until it can, or its threads would be forgotten.
     pub ledger_blocked: bool = false
+    /// `rows` holds a change that isn't on disk yet. No launch or send leaves while it is set.
+    pub ledger_dirty: bool = false
+    /// `revokes` holds a change that isn't on disk yet, so the stored grant must stay.
+    pub revokes_dirty: bool = false
     pub revokes: Vec<T3Revoke> = []
     pub auth: Option<T3AuthFlow> = .None
     pub wires: Vec<T3Wire> = []
@@ -299,7 +313,9 @@ priv fn t3_refresh_catalog(mut s: T3NetState, search: str, mut out: Vec<T3Effect
 
 /// True when a launch or send may leave now. Otherwise it starts whatever has to happen first.
 priv fn t3_can_dispatch(mut s: T3NetState, needs_model: bool, now: T3Clock, mut out: Vec<T3Effect>) -> bool {
-    if s.last_ok_ns == 0 || now.ns > s.last_ok_ns + T3_FRESH_NS || (needs_model && !s.catalog.loaded) {
+    // The answer on its way may name the saved model.
+    if needs_model && s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Search }) { return false }
+    if !s.session.ready || s.last_ok_ns == 0 || now.ns > s.last_ok_ns + T3_FRESH_NS || (needs_model && !s.catalog.loaded) {
         t3_refresh_catalog(mut s, "", mut out)
         return false
     }
@@ -364,6 +380,7 @@ priv fn t3_drop_contact(mut s: T3NetState, code: u64, msg: str, mut out: Vec<T3E
         }
     }
     s.session = T3Session {}
+    s.last_ok_ns = 0
     let ops = std.mem.take(mut s.ops)
     for op in move ops {
         let cur = op
@@ -373,13 +390,16 @@ priv fn t3_drop_contact(mut s: T3NetState, code: u64, msg: str, mut out: Vec<T3E
     }
     for d in s.detached { t3_orphan_row(mut s.rows, d.op.sid) }
     s.detached = []
+    // Whatever was left running is picked up once the server answers again.
+    if s.rows.any(|r: T3Row| -> bool { r.sid.len() == 0 }) { s.sweep_due_ns = 1 }
 }
 
 priv const T3_MSG_OFFLINE: str = "T3 Code isn't running. Start it, then press ↵ to try again."
 priv const T3_MSG_AUTH: str = "T3 Code needs you to sign in again. Press ↵ to reconnect."
 
 priv fn t3_auth_lost(mut s: T3NetState, mut out: Vec<T3Effect>) {
-    t3_set_conn(mut s, T3Conn.AuthRequired)
+    // A disconnect under way goes on to revoke without the rest of its cleanup.
+    if !(s.conn is T3Conn.Disconnecting) { t3_set_conn(mut s, T3Conn.AuthRequired) }
     t3_drop_contact(mut s, 401, T3_MSG_AUTH, mut out)
 }
 
