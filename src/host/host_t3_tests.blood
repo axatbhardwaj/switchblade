@@ -455,7 +455,7 @@ test "connect signs in once through the browser and disconnect hands Ask AI back
             app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
             assert !st.overrides.t3_enabled && !load_override_store(st.home).t3_enabled && st.chat.backend == AiBackend.OpenCode && st.overlay.toast.starts_with("Disconnected locally")
             assert t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Missing
-            assert t3_read_file(st.home, T3_REVOKE_FILE) is ConfigRead.Text { text } && t3_revokes_decode(text).len() == 1
+            assert t3_read_file(st.home, T3_REVOKE_FILE) is ConfigRead.Text { text } && t3_revokes_decode(text) is .Some(q) && q.len() == 1
         }
     }
 }
