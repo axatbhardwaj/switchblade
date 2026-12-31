@@ -141,7 +141,7 @@ priv fn app_ai_accepts_ask(mut st: LauncherState, now_ns: u64) -> bool {
     }
     if st.mode is ViewMode.Root { st.chat.ctx = ContextAttachment.empty() }
     if st.chat.attachments.len() == 0 { return true }
-    app_set_toast(mut st, if st.chat.session_created { "Attachments aren't supported on T3 Code yet — press ${st.platform.mod_symbol()}J to continue in T3 Code" } else { "Attachments aren't supported on T3 Code yet" }, now_ns)
+    app_set_toast(mut st, if st.chat.session_created { "$T3_TEXT_ONLY — press ${st.platform.mod_symbol()}J to continue in T3 Code" } else { T3_TEXT_ONLY }, now_ns)
     false
 }
 
