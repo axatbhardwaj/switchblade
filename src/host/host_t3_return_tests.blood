@@ -231,7 +231,7 @@ test "a model choice that can't be saved says so" {
             app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
             assert st.overrides.t3_model == "codex/example-codex#high" && st.overlay.toast.contains("couldn't be saved")
             // Without the state here the choice belongs to whoever has it, so nothing changes.
-            st.live.t3.owned = false
+            st.live.t3.home = ""
             st.live.t3.refusal = T3_MSG_LOCKED
             app_handle_key(mut st, mut vs, host, 'm', MOD_CMD, now)
             app_chat_picker_set_query(mut st, "codex low")
