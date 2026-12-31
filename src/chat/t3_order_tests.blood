@@ -340,3 +340,63 @@ test "a thread deleted in T3 Code leaves nothing behind" {
         assert s.rows.len() == 0 && s.detached.len() == 0
     }
 }
+
+test "a thread is looked at again when filing it away was held up" {
+    for held_by in ["busy", "session"] {
+        let s = t3t_ready()
+        t3t_answered(mut s)
+        let (look, _) = t3t_call(t3_net_detach(mut s, T3T_SID, false, t3t_at(100)), "t3_thread_read")
+        let alone = "{\"recentRuns\":[{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"completed\"}]}"
+        if held_by == "session" { s.session.ready = false }
+        let next = t3t_answer(mut s, look, alone, 110)
+        if held_by == "session" {
+            assert !t3t_sends(next).any(|b: (u64, str)| -> bool { b.1.contains("settle") }) && !s.wires.any(|w: T3Wire| -> bool { w.args.contains("settle") })
+            continue
+        }
+        let (settle, _) = t3t_call(next, "t3_thread_organize")
+        let _ = t3_net_on_http(mut s, settle, HttpEvent { kind: HttpEventKind.Error, meta: "not_sent" }, t3t_at(120))
+        // Someone used the thread in the meantime, so the second look lets it go.
+        let (again, _) = t3t_call(t3_net_tick(mut s, t3t_at(10_000)), "t3_thread_read")
+        let after = t3t_answer(mut s, again, "{\"recentRuns\":[{\"runId\":\"run-7\",\"ordinal\":2,\"status\":\"completed\"},{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"completed\"}]}", 10_010)
+        assert t3t_sends(after).len() == 0 && s.rows.len() == 0 && s.detached.len() == 0
+    }
+}
+
+test "an answer that arrives right at a time limit doesn't get past it" {
+    let asks = "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-1\",\"status\":\"waiting\"}]}"
+    let clear = "{\"thread\":{\"pendingRequestCount\":0},\"items\":[]}"
+    // Two minutes of work: a millisecond before still counts, the last one doesn't.
+    for ms in [119_999u64, 120_000] {
+        let s = t3t_ready()
+        let wait = t3t_running(mut s)
+        let (scan, _) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 110_000), "t3_thread_read")
+        let _ = t3t_answer(mut s, scan, asks, ms)
+        assert s.ops[0].phase == (if ms < 120_000 { T3Phase.NeedsApproval } else { T3Phase.Stopping })
+    }
+    // Ten minutes for an approval.
+    for ms in [604_999u64, 605_000] {
+        let s = t3t_ready()
+        let wait = t3t_running(mut s)
+        let (scan, _) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 5_000), "t3_thread_read")
+        let (next, _) = t3t_call(t3t_answer(mut s, scan, asks, 5_000), "t3_thread_wait")
+        let (last, _) = t3t_call(t3t_answer(mut s, next, T3T_SLICE, 604_000), "t3_thread_read")
+        let _ = t3t_answer(mut s, last, clear, ms)
+        assert s.ops[0].phase == (if ms < 605_000 { T3Phase.Running } else { T3Phase.Stopping })
+    }
+}
+
+test "a thread deleted before its first run was found leaves nothing behind" {
+    for stop in [false, true] {
+        let s = t3t_ready()
+        let effs = t3t_ask(mut s, "Why?", 0)
+        let (launch, _) = t3t_call(effs, "t3_thread_launch")
+        let (find, _) = t3t_call(t3_net_on_http(mut s, launch, HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }, t3t_at(100)), "t3_thread_list")
+        if stop {
+            let _ = t3_net_stop(mut s, T3T_SID, t3t_at(105))
+            find = for w in s.wires { if w.kind is T3WireKind.Lookup { break w.id } } else { find }
+        }
+        let (first, _) = t3t_call(t3t_answer(mut s, find, "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}", 110), "t3_thread_read")
+        let _ = t3t_refuse(mut s, first, "thread_not_found", 120)
+        assert s.rows.len() == 0 && s.detached.len() == 0 && !s.ops.any(|o: T3Op| -> bool { o.phase is T3Phase.Uncertain })
+    }
+}
