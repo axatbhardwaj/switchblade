@@ -368,6 +368,7 @@ priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, h
         }
         RowActionKind.RunCommand => if rkind is DisplayRowKind.Command && st.rows[row_idx].ask_prompt.len() > 0 {
             let prompt = st.rows[row_idx].ask_prompt.clone()
+            if !app_ai_accepts_ask(mut st, now_ns) { return () }
             app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
             app_chat_submit(mut st, host, prompt, now_ns)
         } else if rkind is DisplayRowKind.Command && st.rows[row_idx].files_query.len() > 0 {
