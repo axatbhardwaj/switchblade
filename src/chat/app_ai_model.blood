@@ -430,6 +430,11 @@ priv fn chat_picker_current(chat: ChatState) -> str {
 priv fn app_chat_picker_apply(mut st: LauncherState, host: HostHandle, choice: OcModelChoice, now_ns: u64) needs { Http, Store } {
     let picked = choice.ref_str.clone()
     if st.chat.backend is AiBackend.T3Code {
+        if st.is_live() && !st.live.t3.owned {
+            app_chat_picker_close(mut st)
+            app_set_toast(mut st, if st.live.t3.refusal.len() > 0 { st.live.t3.refusal.clone() } else { T3_MSG_AUTH }, now_ns)
+            return ()
+        }
         if picked.len() > 0 && !t3_model_ref_ok(picked) {
             app_chat_picker_close(mut st)
             app_set_toast(mut st, "That model's name can't be saved, so your choice wasn't changed", now_ns)
