@@ -18,6 +18,11 @@ priv fn t3_orphan_row(mut rows: Vec<T3Row>, sid: str) {
     for i in 0..rows.len() { if rows[i].sid == sid { rows[i].sid = "" } }
 }
 
+priv fn t3_touch_ledger(mut s: T3NetState, mut out: Vec<T3Effect>) {
+    s.ledger_dirty = true
+    out.push(T3Effect.SaveLedger)
+}
+
 /// Write `op` to the ledger. Call it before the request it describes goes out.
 priv fn t3_sync_row(mut s: T3NetState, op: T3Op, mut out: Vec<T3Effect>) {
     // A launch nobody confirmed stays `pending_launch`: only that kind can be looked up and pruned later.
@@ -30,13 +35,13 @@ priv fn t3_sync_row(mut s: T3NetState, op: T3Op, mut out: Vec<T3Effect>) {
     }
     let at = for i in 0..s.rows.len() { if s.rows[i].sid == op.sid { break Option<u64>.Some(i) } } else { Option<u64>.None }
     if at is .Some(i) { s.rows[i] = row } else { s.rows.push(row) }
-    out.push(T3Effect.SaveLedger)
+    t3_touch_ledger(mut s, mut out)
 }
 
 priv fn t3_drop_row(mut s: T3NetState, sid: str, thread_id: str, mut out: Vec<T3Effect>) {
     let before = s.rows.len()
     s.rows.retain(|r: T3Row| -> bool { !(sid.len() > 0 && r.sid == sid) && !(thread_id.len() > 0 && r.thread_id == thread_id) })
-    if s.rows.len() != before { out.push(T3Effect.SaveLedger) }
+    if s.rows.len() != before { t3_touch_ledger(mut s, mut out) }
 }
 
 // --- Transitions ---
@@ -83,16 +88,29 @@ priv fn t3_mark_uncertain(mut s: T3NetState, mut op: T3Op, detached: bool, mut o
 priv fn t3_end_contact(mut s: T3NetState, mut op: T3Op, code: u64, msg: str) {
     if op.phase is T3Phase.Idle || op.phase is T3Phase.Uncertain { return () }
     t3_fail(mut s, mut op, code, msg)
-    t3_orphan_row(mut s.rows, op.sid)
     if op.phase is T3Phase.Sending && !op.sent {
+        // Nothing left, so the thread and its row are as they were.
         op.run_id = op.prev_run_id.clone()
         op.acked = true
         t3_rest(mut op)
-    } else if op.acked {
+        return ()
+    }
+    t3_orphan_row(mut s.rows, op.sid)
+    if op.acked {
         op.phase = T3Phase.Uncertain
     } else {
         op.done = true
     }
+}
+
+/// The server is gone. A confirmed run keeps its row as it is, so the sweep can stop it once the server is back.
+priv fn t3_lose_server(mut s: T3NetState, mut op: T3Op, detached: bool) {
+    t3_end_contact(mut s, mut op, 0, T3_MSG_OFFLINE)
+    if detached { op.done = true }
+    s.session = T3Session {}
+    s.last_ok_ns = 0
+    s.sweep_due_ns = 1
+    if s.conn is T3Conn.Ready { t3_set_conn(mut s, T3Conn.Offline) }
 }
 
 priv fn t3_confirm(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
@@ -353,7 +371,8 @@ priv fn t3_on_wait(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bo
         }
         _ => {
             if t3_back_off(mut op, now) { return () }
-            if op.phase is T3Phase.Stopping { t3_mark_uncertain(mut s, mut op, detached, mut out) } else {
+            if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, detached) }
+            else if op.phase is T3Phase.Stopping { t3_mark_uncertain(mut s, mut op, detached, mut out) } else {
                 t3_end_contact(mut s, mut op, 0, "T3 Code stopped responding")
                 s.sweep_due_ns = now.ns + T3_FRESH_NS
             }
@@ -396,9 +415,10 @@ priv fn t3_on_wait(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bo
 
 // --- Lost launches, stops ---
 
-/// No thread turned up. A user's stop or question ends here; the row waits for a later sweep.
+/// No thread turned up. A user's stop or question ends here, and the row waits for a later sweep. Only
+/// clean misses on a healthy server let an old one be forgotten.
 priv fn t3_give_up_launch(mut s: T3NetState, mut op: T3Op, detached: bool, now: T3Clock, mut out: Vec<T3Effect>) {
-    if s.conn is T3Conn.Ready && detached && now.s >= op.created_s + T3_PRUNE_AFTER_S && op.grant_id == s.grant.grant_id {
+    if s.conn is T3Conn.Ready && detached && !op.unsure && now.s >= op.created_s + T3_PRUNE_AFTER_S && op.grant_id == s.grant.grant_id {
         t3_drop_row(mut s, op.sid, "", mut out)
         op.done = true
         return ()
@@ -412,6 +432,8 @@ priv fn t3_give_up_launch(mut s: T3NetState, mut op: T3Op, detached: bool, now: 
 }
 
 priv fn t3_on_lookup(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bool, now: T3Clock, mut out: Vec<T3Effect>) {
+    let clean = reply is T3Reply.Data { value: page } && json_get(page, "threads") is .Some(std.json.Value.List { items: none }) && none.len() == 0
+    if !clean { op.unsure = true }
     if reply is T3Reply.Data { value } && json_get(value, "threads") is .Some(std.json.Value.List { items }) && items.len() == 1 {
         let tid = json_str(items[0], "threadId")
         let link = json_str(items[0], "link")
@@ -423,8 +445,7 @@ priv fn t3_on_lookup(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: 
         }
     }
     if reply is T3Reply.Unreachable {
-        t3_end_contact(mut s, mut op, 0, T3_MSG_OFFLINE)
-        t3_set_conn(mut s, T3Conn.Offline)
+        t3_lose_server(mut s, mut op, detached)
         return ()
     }
     if !t3_back_off(mut op, now) { t3_give_up_launch(mut s, mut op, detached, now, mut out) }
@@ -464,6 +485,8 @@ priv fn t3_on_interrupt(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detache
             else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         }
         T3Reply.Failure { .. } => t3_mark_uncertain(mut s, mut op, detached, mut out)
-        _ => if !t3_back_off(mut op, now) { t3_mark_uncertain(mut s, mut op, detached, mut out) }
+        _ => if !t3_back_off(mut op, now) {
+            if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, detached) } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
+        }
     }
 }
