@@ -8,7 +8,10 @@ priv fn app_t3_load_files(mut st: LauncherState) -> Option<T3Grant> needs { std.
         ConfigRead.Missing => ()
         ConfigRead.Failed => st.live.http.t3.revokes_blocked = true
         ConfigRead.Text { text } => match t3_revokes_decode(text) {
-            .Some(items) => st.live.http.t3.revokes = items
+            .Some(items) => {
+                st.live.http.t3.revokes = items
+                st.live.http.t3.unanswered = t3_revokes_unanswered(text)
+            }
             .None => st.live.http.t3.revokes_blocked = true
         }
     }
@@ -41,7 +44,7 @@ priv fn app_t3_save_ledger(mut st: LauncherState) needs { Store } {
 }
 
 priv fn app_t3_save_revokes(mut st: LauncherState) needs { Store } {
-    let text = if st.live.http.t3.revokes.len() > 0 { t3_revokes_encode(st.live.http.t3.revokes) } else { "" }
+    let text = if st.live.http.t3.revokes.len() > 0 || st.live.http.t3.unanswered { t3_revokes_encode(st.live.http.t3.revokes, st.live.http.t3.unanswered) } else { "" }
     st.live.http.t3.revokes_dirty = !app_t3_owns(st) || st.live.http.t3.revokes_blocked || !t3_write_file(st.live.t3.home, T3_REVOKE_FILE, text)
 }
 
