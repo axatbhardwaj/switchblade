@@ -127,7 +127,7 @@ test "a launcher with T3 Code off still takes over a revoke that is waiting" {
             defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
             let host = HostHandle { raw: 0 }
             let home = resolve_store_home("/synthetic", tmp)
-            assert t3_prepare_dir(home) && t3_write_file(home, T3_REVOKE_FILE, t3_revokes_encode([T3Revoke { client_id: "client-old", access_token: "token-old" }]))
+            assert t3_prepare_dir(home) && t3_write_file(home, T3_REVOKE_FILE, t3_revokes_encode([T3Revoke { client_id: "client-old", access_token: "token-old" }], false))
             let first = t3w_open(home, false)
             let second = t3w_open(home, false)
             app_t3_shutdown(mut first, host)
