@@ -429,7 +429,7 @@ priv fn app_chat_finish_graduate(mut st: LauncherState, host: HostHandle, sid: s
 
 priv fn app_chat_graduate(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
-    if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, 0) }
+    if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, now_ns) }
     if st.chat.backend is AiBackend.T3Code {
         app_t3_handoff(mut st, host, now_ns)
         return ()
