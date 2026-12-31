@@ -13,6 +13,13 @@ priv fn t3t_interrupting(mut s: T3NetState) -> u64 {
     wire
 }
 
+/// The look at the thread's runs that comes before filing it away, answered with only our own.
+priv fn t3t_only_ours(mut s: T3NetState, effs: Vec<T3Effect>, ms: u64) -> Vec<T3Effect> {
+    let (wire, body) = t3t_call(effs, "t3_thread_read")
+    assert body.contains("\"runLimit\":50") && !body.contains("beforePosition")
+    t3t_answer(mut s, wire, "{\"recentRuns\":[{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"interrupted\"}]}", ms)
+}
+
 test "a stop is run-scoped, confirmed by the server, and drops late text" {
     let s = t3t_ready()
     let chat = t3t_chat()
@@ -133,7 +140,8 @@ test "a launch nobody can find backs off, gives up uncertain, and keeps its row"
         list = t3t_call(t3_net_tick(mut s, t3t_at(at)), "t3_thread_list").0
     }
     let _ = t3t_answer(mut s, list, "{\"threads\":[]}", at)
-    assert s.ops.len() == 0 && s.events.any(|e: T3Event| -> bool { e is T3Event.Uncertain { .. } })
+    // The chat remembers the doubt, so Return can ask before repeating the question.
+    assert t3t_is_uncertain(s)
     assert s.rows.len() == 1 && s.rows[0].kind == T3RowKind.PendingLaunch && s.rows[0].sid == ""
 }
 
@@ -179,7 +187,8 @@ test "an abandoned conversation stops and settles by itself from every phase" {
     let (ok, other) = t3_net_ask(mut s, T3Ask { sid: "ses_switchblade_t3_2", title: "Next", prompt: "Next?" }, t3t_at(20))
     assert ok && t3t_sends(other).len() == 1
     let (intr, _) = t3t_call(t3t_answer(mut s, launch, T3T_ACK, 30), "t3_thread_interrupt")
-    let (settle, body) = t3t_call(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 40), "t3_thread_organize")
+    let look = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 40)
+    let (settle, body) = t3t_call(t3t_only_ours(mut s, look, 41), "t3_thread_organize")
     assert body.contains("\"action\":\"settle\"") && body.contains("\"threadId\":\"thread-a\"")
     let _ = t3t_answer(mut s, settle, "{\"threadId\":\"thread-a\"}", 50)
     assert s.detached.len() == 0 && s.ops.len() == 1 && s.ops[0].sid == "ses_switchblade_t3_2" && !s.rows.any(|r: T3Row| -> bool { r.thread_id == "thread-a" })
@@ -190,10 +199,12 @@ test "an abandoned conversation stops and settles by itself from every phase" {
     let stopping = t3t_ready()
     let intr2 = t3t_interrupting(mut stopping)
     assert t3t_sends(t3_net_detach(mut stopping, T3T_SID, false, t3t_at(1_010))).len() == 0
-    let _ = t3t_call(t3t_answer(mut stopping, intr2, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 1_020), "t3_thread_organize")
+    let look2 = t3t_answer(mut stopping, intr2, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 1_020)
+    let _ = t3t_call(t3t_only_ours(mut stopping, look2, 1_021), "t3_thread_organize")
     let idle = t3t_ready()
     t3t_answered(mut idle)
-    let _ = t3t_call(t3_net_detach(mut idle, T3T_SID, false, t3t_at(1_000)), "t3_thread_organize")
+    let look3 = t3_net_detach(mut idle, T3T_SID, false, t3t_at(1_000))
+    let _ = t3t_call(t3t_only_ours(mut idle, look3, 1_001), "t3_thread_organize")
 }
 
 test "an uncertain thread is forgotten only when the user dismisses it, and never touched" {
@@ -263,7 +274,8 @@ test "disconnect stops its own run, revokes, then forgets the credential" {
     let s = t3t_ready()
     let _ = t3t_running(mut s)
     let (intr, _) = t3t_call(t3_net_disconnect(mut s, t3t_at(1_000)), "t3_thread_interrupt")
-    let (settle, _) = t3t_call(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 1_010), "t3_thread_organize")
+    let look = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 1_010)
+    let (settle, _) = t3t_call(t3t_only_ours(mut s, look, 1_011), "t3_thread_organize")
     let revoke = t3t_sends(t3t_answer(mut s, settle, "{}", 1_020))
     assert revoke.len() == 1 && revoke[0].1 == "token=synthetic-token&client_id=synthetic-client" && s.grant.is_set()
     let _ = t3_net_on_http(mut s, revoke[0].0, t3t_http(200, "{}", ""), t3t_at(1_030))
