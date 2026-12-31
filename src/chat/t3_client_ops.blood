@@ -25,10 +25,11 @@ priv fn t3_touch_ledger(mut s: T3NetState, mut out: Vec<T3Effect>) {
 
 /// Write `op` to the ledger. Call it before the request it describes goes out.
 priv fn t3_sync_row(mut s: T3NetState, op: T3Op, mut out: Vec<T3Effect>) {
-    // A launch nobody confirmed stays `pending_launch`: only that kind can be looked up and pruned later.
-    let kind = if !op.acked { if op.is_send { if op.phase is T3Phase.Uncertain { T3RowKind.Uncertain } else { T3RowKind.PendingSend } } else { T3RowKind.PendingLaunch } }
-        else if op.phase is T3Phase.Uncertain { T3RowKind.Uncertain }
-        else { T3RowKind.Active }
+    // A launch without a thread stays `pending_launch`: only that kind can be looked up and pruned later.
+    let kind = if op.phase is T3Phase.Uncertain && op.thread_id.len() > 0 { T3RowKind.Uncertain }
+        else if op.acked { T3RowKind.Active }
+        else if op.is_send { T3RowKind.PendingSend }
+        else { T3RowKind.PendingLaunch }
     let row = T3Row {
         grant_id: op.grant_id.clone(), kind, request_id: op.request_id.clone(), thread_id: op.thread_id.clone(),
         prev_run_id: op.prev_run_id.clone(), run_id: op.run_id.clone(), link: op.link.clone(), created_s: op.created_s, sid: op.sid.clone(),
@@ -64,9 +65,23 @@ priv fn t3_fail(mut s: T3NetState, mut op: T3Op, code: u64, msg: str) {
     t3_push_chat(mut s, op.sid, OcEvent.Error { code, msg: msg.clone() })
 }
 
-/// The run ended, so the thread takes a follow-up.
-priv fn t3_rest(mut op: T3Op) {
+/// Why a resting thread's newest question ended, so Return repeats only what is safe to repeat.
+@derive(Copy, Eq)
+pub enum T3End {
+    /// The run finished and its answer was shown, empty or cut short included. Never asked again.
+    Answered,
+    /// The run finished but its answer couldn't be read. Only the reading is repeated.
+    Unread,
+    Stopped,
+    Failed,
+    /// The question never left.
+    NotSent,
+}
+
+/// The run ended, so the thread takes a follow-up. `end` says what may be repeated.
+priv fn t3_rest(mut op: T3Op, end: T3End) {
     op.phase = T3Phase.Idle
+    op.end = end
     op.scan = T3Scan {}
     op.tries = 0
     op.retry_at_ns = 0
@@ -81,6 +96,11 @@ priv fn t3_mark_uncertain(mut s: T3NetState, mut op: T3Op, detached: bool, mut o
         op.done = true
     } else {
         s.events.push(T3Event.Uncertain { sid: op.sid.clone() })
+        if op.thread_id.len() == 0 {
+            // Nobody found this launch's thread yet, so the sweep keeps looking while the chat stays open.
+            t3_orphan_row(mut s.rows, op.sid)
+            s.sweep_due_ns = 1
+        }
     }
 }
 
@@ -88,11 +108,16 @@ priv fn t3_mark_uncertain(mut s: T3NetState, mut op: T3Op, detached: bool, mut o
 priv fn t3_end_contact(mut s: T3NetState, mut op: T3Op, code: u64, msg: str) {
     if op.phase is T3Phase.Idle || op.phase is T3Phase.Uncertain { return () }
     t3_fail(mut s, mut op, code, msg)
+    if op.phase is T3Phase.Reading {
+        // The run is over. Only its answer is missing.
+        t3_rest(mut op, T3End.Unread)
+        return ()
+    }
     if op.phase is T3Phase.Sending && !op.sent {
         // Nothing left, so the thread and its row are as they were.
         op.run_id = op.prev_run_id.clone()
         op.acked = true
-        t3_rest(mut op)
+        t3_rest(mut op, T3End.NotSent)
         return ()
     }
     t3_orphan_row(mut s.rows, op.sid)
@@ -124,12 +149,21 @@ priv fn t3_confirm(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
     if !(op.phase is T3Phase.Stopping) { op.phase = T3Phase.Running }
 }
 
-priv fn t3_stopped(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
+/// What a finished run's status means for asking again. One that completed is never asked again.
+priv fn t3_end_of(status: str) -> T3End {
+    match status {
+        "completed" => T3End.Unread
+        "failed" | "rolled_back" => T3End.Failed
+        _ => T3End.Stopped
+    }
+}
+
+priv fn t3_stopped(mut s: T3NetState, mut op: T3Op, end: T3End, mut out: Vec<T3Effect>) {
     t3_resolve_pill(mut s, mut op)
-    if op.acked { t3_rest(mut op) } else if op.is_send {
+    if op.acked { t3_rest(mut op, end) } else if op.is_send {
         op.run_id = op.prev_run_id.clone()
         op.acked = true
-        t3_rest(mut op)
+        t3_rest(mut op, T3End.NotSent)
         t3_sync_row(mut s, op, mut out)
     } else {
         t3_drop_row(mut s, op.sid, "", mut out)
@@ -143,7 +177,15 @@ priv fn t3_begin_stop(mut s: T3NetState, mut op: T3Op, note: str, now: T3Clock, 
     if op.phase is T3Phase.Idle || op.phase is T3Phase.Uncertain || op.phase is T3Phase.Stopping { return () }
     op.note = note.clone()
     if !op.sent {
-        t3_stopped(mut s, mut op, mut out)
+        t3_stopped(mut s, mut op, T3End.NotSent, mut out)
+        return ()
+    }
+    if op.phase is T3Phase.Reading {
+        // The run already finished, so there is nothing to interrupt.
+        t3_drop_wire(mut s, op.wire, mut out)
+        op.wire = 0
+        op.op_gen = op.op_gen + 1
+        t3_stopped(mut s, mut op, T3End.Unread, mut out)
         return ()
     }
     t3_resolve_pill(mut s, mut op)
@@ -321,7 +363,7 @@ priv fn t3_on_launch(mut s: T3NetState, mut op: T3Op, reply: T3Reply, mut out: V
         }
         T3Reply.Failure { code, msg } => if t3_code_is_ambiguous(code) { op.lost = true } else {
             t3_drop_row(mut s, op.sid, "", mut out)
-            if op.phase is T3Phase.Stopping { t3_stopped(mut s, mut op, mut out) } else {
+            if op.phase is T3Phase.Stopping { t3_stopped(mut s, mut op, T3End.NotSent, mut out) } else {
                 t3_fail(mut s, mut op, 0, if msg.len() > 0 { msg } else { "T3 Code couldn't start this question" })
             }
             op.done = true
@@ -343,11 +385,11 @@ priv fn t3_on_send(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bo
         }
         T3Reply.Failure { code, msg } => if t3_code_is_ambiguous(code) { t3_mark_uncertain(mut s, mut op, detached, mut out) } else {
             let stopping = op.phase is T3Phase.Stopping
-            if stopping { t3_stopped(mut s, mut op, mut out) } else {
+            if stopping { t3_stopped(mut s, mut op, T3End.NotSent, mut out) } else {
                 t3_fail(mut s, mut op, 0, if msg.len() > 0 { msg } else { "T3 Code couldn't take this follow-up" })
                 op.run_id = op.prev_run_id.clone()
                 op.acked = true
-                t3_rest(mut op)
+                t3_rest(mut op, T3End.NotSent)
                 t3_sync_row(mut s, op, mut out)
             }
             if code == "thread_not_found" || code == "thread_not_sendable" {
@@ -366,6 +408,8 @@ priv fn t3_on_wait(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bo
         T3Reply.Failure { msg, .. } => {
             if op.phase is T3Phase.Stopping { t3_mark_uncertain(mut s, mut op, detached, mut out) } else {
                 t3_end_contact(mut s, mut op, 0, if msg.len() > 0 { msg } else { "T3 Code lost track of this question" })
+                // Its run may still be going, so the sweep stops it.
+                s.sweep_due_ns = now.ns + T3_FRESH_NS
             }
             return ()
         }
@@ -392,7 +436,7 @@ priv fn t3_on_wait(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bo
         return ()
     }
     if op.phase is T3Phase.Stopping {
-        t3_stopped(mut s, mut op, mut out)
+        t3_stopped(mut s, mut op, t3_end_of(status), mut out)
         return ()
     }
     t3_resolve_pill(mut s, mut op)
@@ -403,12 +447,12 @@ priv fn t3_on_wait(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bo
         }
         "interrupted" => {
             op.note = "Stopped in T3 Code"
-            t3_stopped(mut s, mut op, mut out)
+            t3_stopped(mut s, mut op, T3End.Stopped, mut out)
         }
         _ => {
             let msg = if status == "failed" { "The run failed in T3 Code" } else if status == "cancelled" { "The run was cancelled in T3 Code" } else { "The run was rolled back in T3 Code" }
             t3_fail(mut s, mut op, 0, msg)
-            t3_rest(mut op)
+            t3_rest(mut op, T3End.Failed)
         }
     }
 }
@@ -465,7 +509,7 @@ priv fn t3_on_find_run(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached
             if json_u64(run, "ordinal", 0) != 1 || !t3_id_ok(rid) { continue }
             op.run_id = rid
             t3_confirm(mut s, mut op, mut out)
-            if op.phase is T3Phase.Stopping && t3_is_terminal(json_str(run, "status")) { t3_stopped(mut s, mut op, mut out) }
+            if op.phase is T3Phase.Stopping && t3_is_terminal(json_str(run, "status")) { t3_stopped(mut s, mut op, t3_end_of(json_str(run, "status")), mut out) }
             return ()
         }
     }
@@ -478,10 +522,10 @@ priv fn t3_on_interrupt(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detache
             let status = json_str(value, "status")
             let mine = json_str(value, "threadId") == op.thread_id
             let same_run = json_str(value, "runId") == op.run_id
-            if mine && status == "no_active_run" && (same_run || json_str(value, "runId").len() == 0) { t3_stopped(mut s, mut op, mut out) }
+            if mine && status == "no_active_run" && (same_run || json_str(value, "runId").len() == 0) { t3_stopped(mut s, mut op, T3End.Stopped, mut out) }
             // A cancelled run may have been promoted into another one; the confirming wait tells.
             else if mine && same_run && (status == "interrupt_requested" || status == "cancelled") { op.interrupted = true }
-            else if mine && same_run && t3_is_terminal(status) { t3_stopped(mut s, mut op, mut out) }
+            else if mine && same_run && t3_is_terminal(status) { t3_stopped(mut s, mut op, t3_end_of(status), mut out) }
             else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         }
         T3Reply.Failure { .. } => t3_mark_uncertain(mut s, mut op, detached, mut out)
