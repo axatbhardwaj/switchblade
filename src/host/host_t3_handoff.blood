@@ -6,7 +6,10 @@ priv fn app_t3_unsent_text(st: LauncherState, chat: ChatState) -> str {
     if !(chat.backend is AiBackend.T3Code) { return "" }
     if chat.held_prompt.len() > 0 { return chat.held_prompt.clone() }
     let n = chat.turns.len()
-    if n > 0 && t3_net_unsent(st.live.http.t3, ChatState.session_id(chat)) { chat.turns[n - 1].user_prompt.clone() } else { "" }
+    let sid = ChatState.session_id(chat)
+    // A first question that was refused never became an operation at all.
+    let refused = chat.phase is ChatPhase.Failed && !chat.session_created && (t3_op_index(st.live.http.t3, sid) is .None)
+    if n > 0 && (refused || t3_net_unsent(st.live.http.t3, sid)) { chat.turns[n - 1].user_prompt.clone() } else { "" }
 }
 
 /// The newest uncertain thread with a link, so a blank chat can still open it after a restart.
@@ -17,6 +20,36 @@ priv fn t3_uncertain_row(rows: Vec<T3Row>) -> Option<T3Row> {
         if rows[i].kind is T3RowKind.Uncertain && t3_link_ok(rows[i].link) { return .Some(rows[i].clone()) }
     }
     .None
+}
+
+/// `chat` is about to be replaced. Say so when a question still waits in it, or, for a `hidden` chat, when one
+/// failed unseen. The message goes out on the next tick, so no later one covers it and a closed panel gets it.
+priv fn app_t3_note_dropped(mut st: LauncherState, chat: ChatState, hidden: bool) {
+    if !(chat.backend is AiBackend.T3Code) { return () }
+    let waits = chat.held_prompt.len() > 0 || t3_net_waiting(st.live.http.t3, ChatState.session_id(chat))
+    if !waits && !(hidden && app_t3_unsent_text(st, chat).len() > 0) { return () }
+    st.live.http.t3.events.push(T3Event.Notice { msg: "The question waiting for T3 Code was dropped" })
+}
+
+/// T3 Code is being switched off: keep what the user typed and never sent, for the next T3 Code chat.
+priv fn app_t3_keep_unsent(mut st: LauncherState) {
+    let kept: Vec<str> = []
+    if st.live.t3.returned.len() > 0 { kept.push(st.live.t3.returned.clone()) }
+    if st.live.ai.stash is .Some(old) {
+        let text = app_t3_unsent_text(st, old)
+        if text.len() > 0 {
+            kept.push(text)
+            let chat = old.clone()
+            chat.held_prompt = ""
+            st.live.ai.stash = .Some(chat)
+        }
+    }
+    let open = app_t3_unsent_text(st, st.chat)
+    if open.len() > 0 {
+        kept.push(open)
+        st.chat.held_prompt = ""
+    }
+    st.live.t3.returned = std.text.join(kept, " ")
 }
 
 /// Open in T3 Code: hand the thread to the user, by browser or by copied link. If neither works, keep it.
@@ -34,11 +67,10 @@ priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) nee
         app_set_toast(mut st, if st.chat.turns.len() == 0 { "Send a message first to open in T3 Code" } else { "No T3 Code thread to open yet" }, now_ns)
         return ()
     }
-    // Let go on disk first: a thread still listed after the user took it over would be stopped on the next start.
+    // On disk first: a thread still listed as running after the user took it over would be stopped on the next start.
     let kept = st.live.http.t3.rows.clone()
     let thread_id = if old_row is .Some(r) { r.thread_id.clone() } else { t3_net_thread(st.live.http.t3, sid) }
-    let effs: Vec<T3Effect> = []
-    t3_drop_row(mut st.live.http.t3, sid, thread_id, mut effs)
+    let effs = t3_net_hand_over(mut st.live.http.t3, sid, thread_id, link)
     app_t3_run_effects(mut st, host, move effs, clock)
     if st.live.http.t3.ledger_dirty {
         st.live.http.t3.rows = kept
@@ -61,6 +93,10 @@ priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) nee
         let released = t3_net_release(mut st.live.http.t3, sid)
         app_t3_run_effects(mut st, host, move released, clock)
         app_chat_start_over(mut st, st.chat.gen)
+    } else {
+        let dropped: Vec<T3Effect> = []
+        t3_drop_row(mut st.live.http.t3, "", thread_id, mut dropped)
+        app_t3_run_effects(mut st, host, move dropped, clock)
     }
     app_ai_sync_server(mut st)
     app_chat_clear_composer(mut st)
