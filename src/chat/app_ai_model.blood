@@ -431,12 +431,13 @@ priv fn app_chat_picker_apply(mut st: LauncherState, host: HostHandle, choice: O
     let picked = choice.ref_str.clone()
     if st.chat.backend is AiBackend.T3Code {
         st.overrides.t3_model = picked.clone()
-        if st.is_live() { save_override_store(st.home, st.overrides) }
+        let saved = !st.is_live() || try_save_override_store(st.home, st.overrides)
         st.live.http.t3.saved_model = picked.clone()
         st.live.http.t3.searched = ""
         st.chat.configured_model = picked
         app_chat_picker_close(mut st)
-        app_set_toast(mut st, if st.chat.turns.len() > 0 { "Model: ${choice.title} · starts with your next new thread" } else { "Model: ${choice.title}" }, now_ns)
+        let when = if !saved { " until Switchblade quits — it couldn't be saved" } else if st.chat.turns.len() > 0 { " · starts with your next new thread" } else { "" }
+        app_set_toast(mut st, "Model: ${choice.title}$when", now_ns)
         return ()
     }
     st.chat.model = .Some(picked.clone())
