@@ -53,6 +53,8 @@ test "every failure shape is typed, and only a read refusal counts as refused" {
 
 test "a lost session may repeat reads and stops, never a launch or a send" {
     for tool in ["orchestrator_capabilities", "t3_thread_wait", "t3_thread_read", "t3_thread_list", "t3_thread_interrupt"] { assert t3_tool_is_idempotent(tool) }
+    // Settling again later could undo what the user did on the thread meanwhile.
+    assert !t3_tool_is_idempotent("t3_thread_organize")
     assert !t3_tool_is_idempotent("t3_thread_launch") && !t3_tool_is_idempotent("t3_thread_send")
 }
 
