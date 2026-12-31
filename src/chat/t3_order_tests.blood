@@ -2,10 +2,10 @@
 /// the user already works in. Synthetic wire replies only.
 namespace switchblade
 
-/// One thread's history, oldest first: two runs taking turns. `run-1` is ours.
+/// One thread's history, oldest first: two runs taking turns. `run-1` is ours, and someone steered it once.
 priv const T3O_ITEMS: Vec<(str, str, str)> = [
     ("run-0", "user_message", "before"), ("run-0", "assistant_message", "not ours"), ("run-1", "user_message", "Why?"),
-    ("run-1", "assistant_message", "First"), ("run-7", "user_message", "desktop"), ("run-1", "assistant_message", "Second"),
+    ("run-1", "assistant_message", "First"), ("run-7", "user_message", "desktop"), ("run-1", "user_message", "and shorter"), ("run-1", "assistant_message", "Second"),
     ("run-7", "assistant_message", "not ours"), ("run-1", "assistant_message", "Third"), ("run-7", "user_message", "again"),
 ]
 
@@ -36,23 +36,38 @@ test "an answer is complete however runs interleave and pages split" {
         let pages: u64 = 0
         while open.len() > 0 {
             pages = pages + 1
-            assert open.len() == 1 && pages <= 9
+            assert open.len() == 1 && pages <= 10
             open = t3t_sends(t3t_answer(mut s, open[0].0, t3o_page(size, t3o_before(open[0].1), 99), 40 + pages))
         }
         let _ = t3t_apply(mut s, mut chat, 60)
         assert ChatState.last_assistant_text(chat) == "First\n\nSecond\n\nThird"
-        // The page holding something older than our own prompt is the last one read.
-        assert size != 1 || pages == 8
+        // A first question has nothing of ours before it, so only the start of the thread ends the search.
+        assert size != 1 || pages == 10
     }
 }
 
+test "a follow-up's answer is read back to our previous run and no further" {
+    let s = t3t_ready()
+    t3t_answered(mut s)
+    let chat = t3t_chat()
+    s.events = []
+    let (send, _) = t3t_call(t3t_ask(mut s, "And then?", 100), "t3_thread_send")
+    let (wait, _) = t3t_call(t3t_answer(mut s, send, "{\"threadId\":\"thread-a\",\"runId\":\"run-2\",\"delivery\":\"started\"}", 110), "t3_thread_wait")
+    let (p1, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-2", "completed"), 120), "t3_thread_read")
+    // Another run's items end nothing, wherever they sit.
+    let (p2, _) = t3t_call(t3t_answer(mut s, p1, "{\"earlierPosition\":8,\"items\":[{\"itemId\":\"i-8\",\"type\":\"user_message\",\"runId\":\"run-7\",\"position\":8},{\"itemId\":\"i-9\",\"type\":\"user_message\",\"runId\":\"run-2\",\"position\":9},{\"itemId\":\"i-10\",\"type\":\"assistant_message\",\"runId\":\"run-2\",\"position\":10,\"text\":\"Last\"}]}", 121), "t3_thread_read")
+    assert t3t_sends(t3t_answer(mut s, p2, "{\"earlierPosition\":4,\"items\":[{\"itemId\":\"i-4\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":4,\"text\":\"old\"},{\"itemId\":\"i-6\",\"type\":\"assistant_message\",\"runId\":\"run-2\",\"position\":6,\"text\":\"Then\"}]}", 122)).len() == 0
+    let _ = t3t_apply(mut s, mut chat, 130)
+    assert ChatState.last_assistant_text(chat) == "Then\n\nLast"
+}
+
 test "a waiting approval is found however runs interleave and pages split" {
-    for size in 1..10u64 { for at in [3u64, 5, 7] {
+    for size in 1..11u64 { for at in [3u64, 6, 8] {
         let s = t3t_ready()
         let wait = t3t_running(mut s)
         let open = t3t_sends(t3t_answer(mut s, wait, T3T_SLICE, 5_000))
         let pages: u64 = 0
-        while pages < 10 && open.len() == 1 && open[0].1.contains("t3_thread_read") {
+        while pages < 11 && open.len() == 1 && open[0].1.contains("t3_thread_read") {
             pages = pages + 1
             open = t3t_sends(t3t_answer(mut s, open[0].0, t3o_page(size, t3o_before(open[0].1), at), 5_000 + pages))
         }
