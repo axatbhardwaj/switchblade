@@ -99,7 +99,8 @@ priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) nee
     app_chat_clear_composer(mut st)
     if opened {
         // Hiding can clear the composer, so the text waits outside it.
-        st.live.t3.returned = left.clone()
+        let kept = st.live.t3.returned
+        st.live.t3.returned = if kept.len() > 0 && left.len() > 0 { "$kept $left" } else { "$kept$left" }
         st.panel.reset_to_root_on_show = true
         app_hide(mut st, host)
         if left.len() > 0 { app_t3_tell(mut st, host, "Opened in T3 Code. What you typed is still in Ask AI", true, now_ns) }
