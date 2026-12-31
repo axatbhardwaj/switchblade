@@ -13,7 +13,9 @@ priv fn t3_items(value: std.json.Value) -> Vec<std.json.Value> {
 priv fn t3_older_page(mut scan: T3Scan, value: std.json.Value, run_id: str) -> Result<Option<u64>, ()> {
     let items = t3_items(value)
     for it in items { if json_str(it, "runId") == run_id { scan.seen = true } }
-    if scan.seen && items.len() > 0 && json_str(items[0], "runId") != run_id { return .Ok(.None) }
+    // Notices carry no run, so judge the page by its oldest item that has one.
+    let oldest = for it in items { if json_str(it, "runId").len() > 0 { break json_str(it, "runId") } } else { "" }
+    if scan.seen && oldest.len() > 0 && oldest != run_id { return .Ok(.None) }
     let raw = json_num_text(value, "earlierPosition") ?? return .Ok(.None)
     let earlier = parse_u64(raw) ?? return .Err(())
     if scan.before is .Some(prev) && earlier >= prev { return .Err(()) }
