@@ -51,8 +51,8 @@ pub struct T3Row {
     pub created_s: i64 = 0
     /// The conversation that owns the row in this process; "" for a row left by an earlier one. Not stored.
     pub sid: str = ""
-    /// Known only while running: someone else uses this thread too.
-    pub shared: bool = false
+    /// Our runs on this thread. 0 when unknown, and then the thread is never settled.
+    pub runs: u64 = 0
 }
 
 pub fn T3Grant.is_set(g: T3Grant) -> bool { g.access_token.len() > 0 }
@@ -210,7 +210,7 @@ priv fn t3_row_kind(slug: str) -> Option<T3RowKind> {
 priv fn t3_ledger_encode(rows: Vec<T3Row>) -> str {
     let out = std.bytes.Bytes.with_capacity(rows.len() * 256)
     for r in rows {
-        out.push_str("${r.grant_id}\t${r.kind.slug()}\t${r.request_id}\t${r.thread_id}\t${r.prev_run_id}\t${r.run_id}\t${r.link}\t${r.created_s}\n")
+        out.push_str("${r.grant_id}\t${r.kind.slug()}\t${r.request_id}\t${r.thread_id}\t${r.prev_run_id}\t${r.run_id}\t${r.link}\t${r.created_s}\t${r.runs}\n")
     }
     bytes_into_str(out)
 }
@@ -223,7 +223,9 @@ priv fn t3_ledger_decode(raw: str) -> Option<Vec<T3Row>> {
     for line in std.text.split(raw, "\n") {
         if line.len() == 0 { continue }
         let c = std.text.split(line, "\t")
-        if c.len() != 8 { return .None }
+        // Eight fields is a list written before runs were counted.
+        if c.len() != 8 && c.len() != 9 { return .None }
+        let runs = if c.len() == 9 { parse_u64(c[8]) ?? return .None } else { 0 }
         let kind = t3_row_kind(c[1]) ?? return .None
         let created = parse_u64(c[7]) ?? return .None
         if created > T3_LAST_EPOCH_S { return .None }
@@ -233,7 +235,7 @@ priv fn t3_ledger_decode(raw: str) -> Option<Vec<T3Row>> {
         if (kind is T3RowKind.Active || kind is T3RowKind.PendingSend) && c[3].len() == 0 { return .None }
         out.push(T3Row {
             grant_id: c[0].clone(), kind, request_id: c[2].clone(), thread_id: c[3].clone(),
-            prev_run_id: c[4].clone(), run_id: c[5].clone(), link: c[6].clone(), created_s,
+            prev_run_id: c[4].clone(), run_id: c[5].clone(), link: c[6].clone(), created_s, runs,
         })
     }
     .Some(out)
