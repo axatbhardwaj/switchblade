@@ -9,14 +9,17 @@ priv fn app_t3_unsent_text(st: LauncherState, chat: ChatState) -> str {
     if n > 0 && t3_net_fate(st.live.http.t3, ChatState.session_id(chat)) == .Some(T3Fate.NotRun) { chat.turns[n - 1].user_prompt.clone() } else { "" }
 }
 
-/// The newest uncertain thread with a link, so a blank chat can still open it after a restart.
+/// The uncertain thread a blank chat points at, also after a restart: the newest that can be opened, else the newest.
 priv fn t3_uncertain_row(rows: Vec<T3Row>) -> Option<T3Row> {
+    let found = Option<T3Row>.None
     let i = rows.len()
     while i > 0 {
         i = i - 1
-        if rows[i].kind is T3RowKind.Uncertain && t3_link_ok(rows[i].link) { return .Some(rows[i].clone()) }
+        if !(rows[i].kind is T3RowKind.Uncertain) { continue }
+        if t3_link_ok(rows[i].link) { return .Some(rows[i].clone()) }
+        if found is .None { found = .Some(rows[i].clone()) }
     }
-    .None
+    found
 }
 
 /// `chat` is about to be replaced. Say so when a question still waits in it, or, for a `hidden` chat, when one
@@ -64,7 +67,7 @@ priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) nee
     let old_row = if link.len() == 0 && st.chat.turns.len() == 0 { t3_uncertain_row(st.live.http.t3.rows) } else { Option<T3Row>.None }
     if old_row is .Some(r) { link = r.link.clone() }
     if !t3_link_ok(link) {
-        app_set_toast(mut st, if st.chat.turns.len() == 0 { "Send a message first to open in T3 Code" } else { "No T3 Code thread to open yet" }, now_ns)
+        app_set_toast(mut st, if old_row is .Some { "That run has no link. Look for it in T3 Code" } else if st.chat.turns.len() == 0 { "Send a message first to open in T3 Code" } else { "No T3 Code thread to open yet" }, now_ns)
         return ()
     }
     // On disk first: a thread still listed as running after the user took it over would be stopped on the next start.
