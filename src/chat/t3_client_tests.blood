@@ -343,3 +343,36 @@ test "an item without a run doesn't end a page scan early" {
     let _ = t3t_apply(mut s, mut chat, 42)
     assert ChatState.last_assistant_text(chat) == "First\n\nSecond"
 }
+
+test "a saved model is searched for even when the list is already being refreshed, and again after a failed search" {
+    let s = t3t_ready()
+    s.saved_model = "claudeAgent/example-rare#high"
+    let probe: Vec<T3Effect> = []
+    t3_refresh_catalog(mut s, "", mut probe)
+    let (list, _) = t3t_call(probe, "orchestrator_capabilities")
+    assert t3t_sends(t3t_ask(mut s, "Why?", 0)).len() == 0 && t3t_sends(t3_net_tick(mut s, t3t_at(16))).len() == 0
+    let (search, body) = t3t_call(t3t_answer(mut s, list, T3T_CAPS, 20), "orchestrator_capabilities")
+    assert body.contains("example-rare")
+    assert t3t_sends(t3t_refuse(mut s, search, "orchestration_error", 30)).len() == 0 && s.ops.len() == 0
+    let again = t3t_call(t3t_ask(mut s, "Why?", 40), "orchestrator_capabilities").1
+    assert again.contains("example-rare")
+}
+
+test "an answer over the size limit keeps its beginning whole and says it was cut" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let wait = t3t_running(mut s)
+    let (page, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
+    let items: Vec<str> = []
+    for i in 0..14u64 {
+        let more = if i == 0 { ",\"textTruncated\":true,\"nextTextOffset\":20000" } else { "" }
+        items.push("{\"itemId\":\"item-$i\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":${i + 1},\"text\":\"${std.text.repeat("a", 20_000)}\"$more}")
+    }
+    let (rest, body) = t3t_call(t3t_answer(mut s, page, "{\"items\":[${std.text.join(items, ",")}]}", 41), "t3_thread_read")
+    assert body.contains("\"itemId\":\"item-0\"") && body.contains("\"textOffset\":20000")
+    assert t3t_sends(t3t_answer(mut s, rest, "{\"items\":[{\"itemId\":\"item-0\",\"text\":\"${std.text.repeat("b", 10_000)}\"}]}", 42)).len() == 0
+    let _ = t3t_apply(mut s, mut chat, 42)
+    let text = ChatState.last_assistant_text(chat)
+    assert text.len() == CHAT_MAX_OUTPUT_BYTES && text.byte(19_999) == 'a' && text.byte(20_000) == 'b' && text.byte(29_999) == 'b'
+    assert chat.phase == ChatPhase.Failed && chat.error_msg.contains("capped")
+}
