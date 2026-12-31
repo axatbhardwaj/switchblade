@@ -461,7 +461,7 @@ priv fn app_wait_ms_for(st: LauncherState, activity: WaitActivity, now_s: i64, n
         w1
     }
     let w2 = if sysmon_wants_tick(st) { std.num.min(w_badge, sysmon_wait_ms(st.live.sysmon.last_poll_ns, now_ns)) } else { w_badge }
-    let oc_wait = app_oc_next_wait_ms(st.live.http, now_ns)
+    let oc_wait = app_ai_next_wait_ms(st, now_ns)
     let w3 = if oc_wait < OC_NO_WAIT_MS { std.num.min(w2, oc_wait) } else { w2 }
     if app_plugin_next_wait_ms(st, now_ns) is .Some(pw) {
         w3 = std.num.min(w3, pw)
