@@ -31,6 +31,19 @@ priv fn app_ai_claim_chat(mut st: LauncherState) {
     if app_ai_chat_is_blank(st) && st.chat.backend != want { app_ai_bind_chat(mut st, want) }
 }
 
+/// Switch T3 Code on or off here. Every way of doing that ends up here, so no chat stays on a backend that is
+/// off. Text that never went out is kept for the next T3 Code chat and never goes to the other backend.
+priv fn app_ai_set_t3(mut st: LauncherState, on: bool) {
+    if !on { app_t3_keep_unsent(mut st) }
+    st.overrides.t3_enabled = on
+    if !on {
+        t3_net_forget_chats(mut st.live.http.t3)
+        app_ai_reset_t3_chats(mut st)
+    }
+    app_ai_sync_command(mut st)
+    app_ai_claim_chat(mut st)
+}
+
 /// Ask AI is opening: settle whose chat it is, and bring back text a handoff returned.
 priv fn app_ai_enter_chat(mut st: LauncherState) {
     app_ai_claim_chat(mut st)
@@ -121,7 +134,7 @@ priv fn app_ai_drop_session(mut st: LauncherState, host: HostHandle, backend: Ai
     }
 }
 
-/// After a disconnect, the open chat and any set-aside one start over on the backend that's left.
+/// With T3 Code off, the open chat and any set-aside one start over on the backend that's left.
 priv fn app_ai_reset_t3_chats(mut st: LauncherState) {
     if st.live.ai.stash is .Some(old) && old.backend is AiBackend.T3Code {
         let next = ChatState.new(old.gen)
