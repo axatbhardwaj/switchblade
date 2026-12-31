@@ -93,17 +93,14 @@ priv const AI_SERVER_DEFAULT_LABEL: str = "server default"
 priv const AI_MODEL_MAX: u64 = 200
 
 /// `provider/model` with an optional `#variant`: non-empty parts and no spaces or control bytes.
-priv fn ai_model_valid(raw: str) -> bool { model_ref_ok(raw, false) }
-
-/// The shape both backends' saved models share. T3 Code's model ids may hold spaces.
-priv fn model_ref_ok(raw: str, spaces: bool) -> bool {
+priv fn ai_model_valid(raw: str) -> bool {
     let s = std.text.trim(raw)
     if s.len() < 3 || s.len() > AI_MODEL_MAX { return false }
     let slash = (try std.text.find(s, "/")).ok() ?? return false
     if slash == 0 || slash + 1 >= s.len() { return false }
     for i: u64 in 0..s.len() {
         let b = s.byte(i)
-        if b < ' ' || (b == ' ' && !spaces) || b == 0x7f || b == '"' || b == '\\' { return false }
+        if b <= ' ' || b == 0x7f || b == '"' || b == '\\' { return false }
     }
     let hash = (try std.text.find(s, "#")).ok() ?? s.len()
     hash > slash + 1 && hash + 1 != s.len() && !std.text.contains(s[0..slash], "#")
