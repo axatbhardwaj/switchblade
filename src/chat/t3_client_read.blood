@@ -82,12 +82,12 @@ priv fn t3_read_next(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
         t3_push_chat(mut s, op.sid, OcEvent.TextEnded { msg_id: op.run_id.clone(), ordinal: 0, text })
         t3_push_chat(mut s, op.sid, OcEvent.Idle)
     }
-    t3_rest(mut op)
+    t3_rest(mut op, T3End.Answered)
 }
 
 priv fn t3_read_failed(mut s: T3NetState, mut op: T3Op) {
     t3_fail(mut s, mut op, 0, "Couldn't read the full answer — press Ctrl+J to open it in T3 Code")
-    t3_rest(mut op)
+    t3_rest(mut op, T3End.Unread)
 }
 
 /// Where an item's text continues: `Ok(None)` when it's complete, `Err` when the server made no progress.
@@ -101,7 +101,11 @@ priv fn t3_on_messages(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3C
     let value = match reply {
         T3Reply.Data { value } => value
         T3Reply.Failure { .. } => { t3_read_failed(mut s, mut op); return () }
-        _ => { if !t3_back_off(mut op, now) { t3_read_failed(mut s, mut op) }; return () }
+        _ => {
+            if t3_back_off(mut op, now) { return () }
+            if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, false) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
     }
     op.tries = 0
     for it in t3_items(value) {
@@ -128,7 +132,11 @@ priv fn t3_on_item_text(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3
     let value = match reply {
         T3Reply.Data { value } => value
         T3Reply.Failure { .. } => { t3_read_failed(mut s, mut op); return () }
-        _ => { if !t3_back_off(mut op, now) { t3_read_failed(mut s, mut op) }; return () }
+        _ => {
+            if t3_back_off(mut op, now) { return () }
+            if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, false) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
     }
     op.tries = 0
     for i in 0..op.scan.items.len() {
