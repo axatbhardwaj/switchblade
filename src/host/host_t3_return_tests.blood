@@ -288,3 +288,23 @@ test "every model the picker accepts is there after a restart, or the choice isn
         }
     }
 }
+
+test "a handoff adds to text that is already waiting, and never replaces it" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for typed in ["", "Draft"] {
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                // Kept by an earlier Disconnect. The chat was open the whole time, so nothing brought it back yet.
+                st.live.t3.returned = "Kept"
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                st.query = typed.clone()
+                app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
+                assert st.live.t3.returned.contains("Kept") && st.live.t3.returned.contains(typed)
+            }
+        }
+    }
+}
