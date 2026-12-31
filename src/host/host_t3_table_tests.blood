@@ -6,10 +6,10 @@ namespace switchblade
 @derive(Copy, Eq)
 enum T3Card { Blank, Unsent, Launching, Lost, Running, Held, Reading, Answered, Unread, Empty, WaitingSend, NotSent, Uncertain }
 @derive(Copy, Eq)
-enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect, OutageReturn, BusyPicker, TimeLimit, AskFromRoot, DisconnectAsk, DeletedReturn, DeletedDisconnect }
+enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect, OutageReturn, BusyPicker, TimeLimit, AskFromRoot, DisconnectAsk, DeletedReturn, DeletedDisconnect, LeftIdle, AskClip }
 
 priv const T3H_CARDS: Vec<T3Card> = [T3Card.Blank, T3Card.Unsent, T3Card.Launching, T3Card.Lost, T3Card.Running, T3Card.Held, T3Card.Reading, T3Card.Answered, T3Card.Unread, T3Card.Empty, T3Card.WaitingSend, T3Card.NotSent, T3Card.Uncertain]
-priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect, T3Act.OutageReturn, T3Act.BusyPicker, T3Act.TimeLimit, T3Act.AskFromRoot, T3Act.DisconnectAsk, T3Act.DeletedReturn, T3Act.DeletedDisconnect]
+priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect, T3Act.OutageReturn, T3Act.BusyPicker, T3Act.TimeLimit, T3Act.AskFromRoot, T3Act.DisconnectAsk, T3Act.DeletedReturn, T3Act.DeletedDisconnect, T3Act.LeftIdle, T3Act.AskClip]
 
 priv fn t3h_card_name(c: T3Card) -> str {
     match c {
@@ -58,6 +58,8 @@ priv fn t3h_act_name(a: T3Act) -> str {
         T3Act.DisconnectAsk => "ask while disconnecting"
         T3Act.DeletedReturn => "return after the thread was deleted"
         T3Act.DeletedDisconnect => "disconnect after the thread was deleted"
+        T3Act.LeftIdle => "left alone for six minutes"
+        T3Act.AskClip => "ask about a clip"
     }
 }
 
@@ -108,6 +110,13 @@ priv fn t3h_keeps(st: LauncherState, text: str) -> bool needs { HttpSimControl }
 
 /// Just past the two minutes one question may take.
 priv const T3H_PAST_LIMIT_NS: u64 = 121_000_000_000
+/// Longer than a chat nobody looks at is kept.
+priv const T3H_IDLE_NS: u64 = 360_000_000_000
+
+/// When the action is over. Time never goes back.
+priv fn t3h_after(act: T3Act, now: u64) -> u64 {
+    if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else if act is T3Act.LeftIdle { now + T3H_IDLE_NS } else { now }
+}
 
 priv fn t3h_wait(mut st: LauncherState, host: HostHandle, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } { for i in 1..4u64 { app_t3_tick(mut st, host, now + i * 500_000_000) } }
 
@@ -205,6 +214,20 @@ priv fn t3h_do(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandl
             app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
             if st.live.http.t3.conn is T3Conn.Disconnecting && st.query != "Something new" { bad.push("a question asked while disconnecting left the composer") }
         }
+        // The panel is closed, and nothing happens for longer than a chat is kept.
+        T3Act.LeftIdle => {
+            app_t3_tick(mut st, host, now)
+            if ChatState.is_live(st.chat) { return false }
+            app_hide(mut st, host)
+            app_chat_check_idle_reset(mut st, host, now + T3H_IDLE_NS)
+        }
+        T3Act.AskClip => {
+            if aside { return false }
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            let _ = ClipboardHistory.record(mut st.clipboard, T3T_CLIP, now_epoch_s())
+            app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+            app_clip_ask_ai(mut st, mut vs, host, 0, now)
+        }
         // The user deletes the thread in T3 Code, and the chat finds out.
         T3Act.DeletedReturn | T3Act.DeletedDisconnect => {
             if x.mine == 0 { return false }
@@ -269,7 +292,7 @@ priv fn t3h_begin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHa
     // --- the action
     let first = t3h_asked("Why?")
     if act is T3Act.Handoff || act is T3Act.HandoffFails || act is T3Act.Draft { st.query = "Draft text" }
-    let after = if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else { now }
+    let after = t3h_after(act, now)
     let applies = match world {
         T3World.Healthy => t3h_do(mut st, mut vs, host, mut x, card, aside, act, now, mut bad)
         T3World.PoolFull => {
@@ -302,7 +325,7 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
     let x = T3Table { s: T3NetState {} }
     let follow = card is T3Card.Held || card is T3Card.WaitingSend || card is T3Card.NotSent
     let draft = act is T3Act.Handoff || act is T3Act.HandoffFails || act is T3Act.Draft
-    let after = if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else { now }
+    let after = t3h_after(act, now)
     let first = t3h_begin(mut st, mut vs, host, mut x, card, aside, act, world, now, mut bad) ?? return []
     app_t3_tick(mut st, host, after)
     if act is T3Act.Handoff && !aside && !st.visible {
@@ -367,7 +390,7 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
         if !shown && !aside_too { bad.push("an operation outlived its chat") }
     }
     // A stop that was already waiting can run out of time.
-    let late = card is T3Card.Held && act is T3Act.TimeLimit
+    let late = card is T3Card.Held && (act is T3Act.TimeLimit || act is T3Act.LeftIdle)
     if !(card is T3Card.Uncertain) && !late && !off && st.live.http.t3.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain }) { bad.push("a thread turned uncertain without a cause") }
     // However Return was reached, a finished answer is on screen now. Esc on an idle chat leaves it.
     let reads = act is T3Act.Return || act is T3Act.ReturnTwice || act is T3Act.EscReturn
@@ -415,7 +438,7 @@ priv const T3H_FILES: Vec<str> = ["t3_oauth.json", "t3_pending_revoke.json", "t3
 /// Put `state` in place of one private file. Returns the bytes a damaged file must keep.
 priv fn t3h_damage(home: str, name: str, state: str) -> str needs { std.sys.Fs, Store } fails { std.sys.IoError } {
     let good = if name == T3_GRANT_FILE { t3_grant_encode(t3t_grant()) }
-        else if name == T3_REVOKE_FILE { t3_revokes_encode([T3Revoke { client_id: "client-old", access_token: "token-old" }]) }
+        else if name == T3_REVOKE_FILE { t3_revokes_encode([T3Revoke { client_id: "client-old", access_token: "token-old" }], false) }
         else { t3_ledger_encode([T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Uncertain, request_id: "sb-old", thread_id: "thread-a", run_id: "run-1", link: T3T_LINK, created_s: 1_800_000_000 }]) }
     match state {
         "good" => { assert t3_write_file(home, name, good); "" }
