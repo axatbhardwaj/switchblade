@@ -163,3 +163,143 @@ test "a revoke that can't be queued keeps the saved sign-in and says what to do"
         }
     }
 }
+
+test "connecting again waits until the last sign-out's revoke is safely stored" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_again")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = t3t_launcher(ViewMode.Root)
+            st.home = resolve_store_home("/synthetic", tmp)
+            assert t3_prepare_dir(st.home) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(st.live.http.t3.grant))
+            std.sys.Fs.make_dir_all("${t3_file_path(st.home, T3_REVOKE_FILE)}/in-the-way")?
+            st.live.http.t3.conn = T3Conn.Offline
+            app_t3_disconnect(mut st, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            t3t_raw_reply(mut st, mut vs, host, "token=synthetic-token", 503, "")
+            app_t3_connect(mut st, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            assert !HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/register") }) && st.overlay.toast.contains("t3_pending_revoke.json")
+            assert t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Text { text } && text.contains("synthetic-token")
+            std.sys.Fs.remove_tree(t3_file_path(st.home, T3_REVOKE_FILE))?
+            app_t3_connect(mut st, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            assert HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/register") })
+            assert t3_read_file(st.home, T3_REVOKE_FILE) is ConfigRead.Text { text } && text.contains("synthetic-token")
+        }
+    }
+}
+
+test "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = t3t_launcher(ViewMode.Root)
+            st.live.http.t3.conn = T3Conn.Offline
+            provide { StoreReadOnly } {
+                app_t3_disconnect(mut st, std.sys.Clock.now())
+                app_t3_tick(mut st, host, std.sys.Clock.now())
+                t3t_raw_reply(mut st, mut vs, host, "token=synthetic-token", 503, "")
+            }
+            assert !st.overrides.t3_enabled && st.overlay.toast.contains("after a restart") && st.overlay.toast.contains("Sharing & access")
+        }
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_unread")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let next = test_launcher(ViewMode.Root, false)
+            next.home = resolve_store_home("/synthetic", tmp)
+            next.platform = Platform.Linux
+            next.overrides.read_failed = true
+            assert t3_prepare_dir(next.home) && t3_write_file(next.home, T3_GRANT_FILE, t3_grant_encode(t3t_grant()))
+            app_t3_init(mut next, HostHandle { raw: 0 }, std.sys.Clock.now())
+            app_t3_tick(mut next, HostHandle { raw: 0 }, std.sys.Clock.now())
+            assert HttpSimControl.requests().len() == 0 && next.live.http.t3.revokes.len() == 0
+            assert t3_read_file(next.home, T3_GRANT_FILE) is ConfigRead.Text { .. }
+        }
+    }
+}
+
+/// The system random source is out.
+priv layer EntropyOut: plugin.host.Entropy {
+    fn bytes(count: u32) -> Vec<u8> { let _ = count; [] }
+}
+
+test "no question leaves without a random request id" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let st = t3t_launcher(ViewMode.Chat)
+            st.live.http.t3.nonce = ""
+            provide { EntropyOut } { app_t3_tick(mut st, host, std.sys.Clock.now()) }
+            app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+            assert t3t_bodies().len() == 0 && st.chat.phase == ChatPhase.Failed && st.chat.error_msg.contains("random")
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            app_chat_retry(mut st, host, std.sys.Clock.now())
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("t3_thread_launch") && !b.contains("sb--") })
+        }
+    }
+}
+
+/// Keeps notification text in the simulated clipboard's queue, so a test can read it back.
+priv layer NotifySpy: Notify needs { ClipboardSimControl } {
+    fn ask(host: HostHandle) { let _ = host }
+    fn timer(host: HostHandle, title: str, body: str) -> bool { let _ = host; let _ = title; ClipboardSimControl.push_poll_text(body); true }
+    fn meetings_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; false }
+    fn hud_toast(host: HostHandle, msg: str, ttl_ms: u64) { let _ = host; let _ = msg; let _ = ttl_ms }
+    fn haptic(host: HostHandle, kind: HapticKind) { let _ = host; let _ = kind }
+    fn announce(host: HostHandle, msg: str) { let _ = host; let _ = msg }
+    fn set_menu_bar_title(host: HostHandle, title: str) { let _ = host; let _ = title }
+    fn set_menu_bar_meeting(host: HostHandle, line: str) { let _ = host; let _ = line }
+}
+
+test "what the user must act on, or would miss, is shown in full as a notification" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, NotifySpy } {
+            let host = HostHandle { raw: 0 }
+            for (end, visible, told) in [(T3RevokeEnd.Queued, true, true), (T3RevokeEnd.Missing, true, true), (T3RevokeEnd.Revoked, true, false), (T3RevokeEnd.Revoked, false, true)] {
+                let st = t3t_launcher(ViewMode.Root)
+                st.visible = visible
+                st.live.http.t3.events = [T3Event.Disconnected { end }]
+                app_t3_flush(mut st, host, std.sys.Clock.now())
+                let note = ClipboardSimControl.pop_poll_text() ?? ""
+                assert (note.len() > 0) == told && (!told || note == st.overlay.toast)
+                assert end == T3RevokeEnd.Revoked || note.contains("Settings → Sharing & access")
+            }
+            // The browser has the screen while signing in.
+            let st = t3t_launcher(ViewMode.Root)
+            st.visible = false
+            st.live.http.t3.events = [T3Event.Connected]
+            app_t3_flush(mut st, host, std.sys.Clock.now())
+            assert ClipboardSimControl.pop_poll_text() == .Some("Connected to T3 Code")
+        }
+    }
+}
+
+test "a handoff keeps the waiting follow-up and refreshes the hint" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            app_chat_stop(mut st, host, now)
+            app_chat_submit(mut st, host, "And then?", now)
+            app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
+            assert st.live.http.t3.ops.len() == 0 && st.query == "And then?" && st.mode is ViewMode.Chat && !st.panel.reset_to_root_on_show
+            // Copying the link of an earlier run leaves the panel open, without the old hint.
+            let blank = t3t_launcher(ViewMode.Chat)
+            blank.live.http.t3.rows = [T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Uncertain, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: T3T_LINK, created_s: 1 }]
+            app_ai_sync_server(mut blank)
+            assert blank.chat.server.has_earlier_run
+            provide { ShellFailTest } { app_handle_key(mut blank, mut vs, host, 'j', MOD_CMD, now) }
+            assert blank.visible && ClipboardSimControl.read_text() == T3T_LINK && !blank.chat.server.has_earlier_run
+        }
+    }
+}
