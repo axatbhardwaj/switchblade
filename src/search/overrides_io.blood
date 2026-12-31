@@ -170,9 +170,9 @@ pub fn OverrideStore.encode_tsv(o: OverrideStore) -> str {
         buf.push_byte('\n')
     }
     if o.t3_enabled { buf.push_str("T3\t1\n") }
-    if model_ref_ok(o.t3_model, true) {
+    if t3_model_ref_ok(o.t3_model) {
         buf.push_str("T3M\t")
-        tsv_push_escaped(mut buf, std.text.trim(o.t3_model))
+        tsv_push_escaped(mut buf, o.t3_model)
         buf.push_byte('\n')
     }
     ov_put_flag(mut buf, "Q", o.snippets_auto_expand, o.snippets_auto_expand_set, true)
@@ -290,7 +290,7 @@ pub fn OverrideStore.decode_tsv(raw: str) -> OverrideStore {
             "WC" => o.window_cycling = WinHalfCycle.from_slug(std.text.lower(std.text.trim(c1)))
             "AM" => if ai_model_valid(ov_field(c1, escaped)) { o.ai_model = std.text.trim(ov_field(c1, escaped)) }
             "T3" => o.t3_enabled = c1 == "1"
-            "T3M" => if model_ref_ok(ov_field(c1, escaped), true) { o.t3_model = std.text.trim(ov_field(c1, escaped)) }
+            "T3M" => if t3_model_ref_ok(ov_field(c1, escaped)) { o.t3_model = ov_field(c1, escaped) }
             "S" => o.screen_share_private = c1 == "1"
             "DC" => if rates_normalize_fiat_code(ov_field(c1, escaped)) is .Some(code) {
                 o.default_currency = code
