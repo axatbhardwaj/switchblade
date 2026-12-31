@@ -35,34 +35,35 @@ test "a warning about a leftover access stays until it was really on screen" {
             }
             // Started hidden and opened later. Another message covers it at first.
             let st = t3w_open(home, false)
+            let vs = LauncherViewState.new()
             st.visible = false
-            t3w_tick(mut st, 0)
+            t3w_frame(mut st, mut vs, 0)
             app_clear_toast(mut st)
             st.visible = true
-            t3w_tick(mut st, 10_000)
+            t3w_frame(mut st, mut vs, 10_000)
             assert st.overlay.toast.contains("Sharing & access")
-            t3w_tick(mut st, 10_050)
+            t3w_frame(mut st, mut vs, 10_050)
             app_set_toast(mut st, "Something else", std.sys.Clock.now() + 10_100_000_000)
-            t3w_tick(mut st, 10_200)
+            t3w_frame(mut st, mut vs, 10_200)
             assert st.overlay.toast == "Something else" && t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Text { .. }
             app_clear_toast(mut st)
-            t3w_tick(mut st, 14_000)
+            t3w_frame(mut st, mut vs, 14_000)
             assert st.overlay.toast.contains("Sharing & access")
             assert app_t3_next_wait_ms(st, std.sys.Clock.now() + 14_000_000_000) <= 5_000
             // Hidden before it was up long enough, then opened again. The time in between doesn't count.
             st.visible = false
-            t3w_tick(mut st, 14_500)
-            t3w_tick(mut st, 19_100)
+            t3w_frame(mut st, mut vs, 14_500)
+            t3w_frame(mut st, mut vs, 19_100)
             st.visible = true
-            t3w_tick(mut st, 19_200)
+            t3w_frame(mut st, mut vs, 19_200)
             assert t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Text { .. } && st.live.t3.unseen.len() == 1
             app_clear_toast(mut st)
             st.visible = true
-            t3w_tick(mut st, 20_000)
+            t3w_frame(mut st, mut vs, 20_000)
             assert st.overlay.toast.contains("Sharing & access")
-            t3w_tick(mut st, 25_100)
+            t3w_frame(mut st, mut vs, 25_100)
             app_clear_toast(mut st)
-            t3w_tick(mut st, 25_200)
+            t3w_frame(mut st, mut vs, 25_200)
             assert st.overlay.toast == "" && t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Missing
             app_t3_shutdown(mut st, host)
         }
@@ -89,7 +90,7 @@ test "a disconnect with nothing to revoke is still said after a restart nobody s
                 let next = t3w_open(home, false)
                 t3w_tick(mut next, 0)
                 assert next.overlay.toast.contains("Sharing & access")
-                if seen { t3w_tick(mut next, 5_100) }
+                if seen { for ms in [0u64, 5_100] { t3w_frame(mut next, mut vs, ms) } }
                 app_t3_shutdown(mut next, host)
             }
             assert t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Missing
@@ -114,6 +115,9 @@ test "what to do fits the footer of every view and chat" {
                     vs.linux_keys = true
                     render_launcher(mut vs, st, FrameOptions { mode, headless: true, platform: Platform.Linux }, 1764590400, 1_000_000_000)
                     let run = vt_find_run(vs, msg) ?? { assert false; return () }
+                    st.live.t3.unseen = [msg.clone()]
+                    app_t3_note_drawn(mut st, vs, 1_000_000_000)
+                    assert st.overlay.feedback.drawn_ns == 1_000_000_000
                     if view_text_w(act, TYPE_UI, 1) > vt_rect(run.rect).w { narrow.push("$name: ${vt_rect(run.rect).w.to_u64()} of ${view_text_w(act, TYPE_UI, 1).to_u64()} for $act") }
                 }
             }
@@ -150,9 +154,129 @@ test "a blank chat doesn't offer a sign-in that can't work here" {
             assert chat_t3_empty_state(st.chat.server, "↵").hint_label == "Reconnect"
             st.live.t3.home = ""
             st.live.t3.refusal = why.clone()
+            st.live.t3.replaced = why == T3_MSG_REPLACED
             app_ai_sync_server(mut st)
             let empty = chat_t3_empty_state(st.chat.server, "↵")
-            assert empty.message.contains(says) && empty.hint_label == "Try Again" && chat_setup_action_label(st.chat) == "Try Again"
+            assert empty.message.contains(says) && empty.hint_label == (if why == T3_MSG_REPLACED { "" } else { "Try Again" }) && chat_setup_action_label(st.chat) == "Try Again"
+        }
+    }
+}
+
+test "a warning nobody could see doesn't count, however long the panel is open" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, NotifyOut } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_compact")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let home = resolve_store_home("/synthetic", tmp)
+            assert t3_prepare_dir(home) && t3_write_file(home, T3_REVOKE_FILE, t3_revokes_encode([], true))
+            // Focused Search: an empty Root has no footer.
+            let st = t3w_open(home, false)
+            st.mode = ViewMode.Root
+            st.overrides.labs_focused_search = true
+            assert focused_compact(st)
+            let vs = LauncherViewState.new()
+            for i in 0..4u64 { t3w_frame(mut st, mut vs, i * 5_100) }
+            assert t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Text { .. }
+            // Typing brings the footer back, and the message with it.
+            st.query = "a"
+            st.dirty = true
+            t3w_frame(mut st, mut vs, 21_000)
+            assert vt_find_run(vs, st.overlay.toast) is .Some && st.overlay.toast.starts_with(T3_DO_CHECK)
+            t3w_frame(mut st, mut vs, 25_900)
+            assert t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Text { .. }
+            t3w_frame(mut st, mut vs, 26_100)
+            assert t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Missing
+            app_t3_shutdown(mut st, HostHandle { raw: 0 })
+        }
+    }
+}
+
+test "every message gets its own time on screen" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, NotifyOut } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_two")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let home = resolve_store_home("/synthetic", tmp)
+            assert t3_prepare_dir(home) && t3_write_file(home, T3_REVOKE_FILE, t3_revokes_encode([], true))
+            let st = t3w_open(home, false)
+            let vs = LauncherViewState.new()
+            t3w_frame(mut st, mut vs, 0)
+            // Another one takes the footer just before the first one's time is up.
+            app_t3_tell(mut st, host, T3_MSG_LOCKED, true, std.sys.Clock.now() + 4_900_000_000)
+            t3w_frame(mut st, mut vs, 4_900)
+            t3w_frame(mut st, mut vs, 5_100)
+            assert st.live.t3.unseen.len() == 2
+            t3w_frame(mut st, mut vs, 10_000)
+            assert st.live.t3.unseen.len() == 1 && t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Text { .. }
+            app_clear_toast(mut st)
+            t3w_frame(mut st, mut vs, 11_000)
+            assert st.overlay.toast.starts_with(T3_DO_CHECK)
+            t3w_frame(mut st, mut vs, 16_100)
+            assert st.live.t3.unseen.len() == 0 && t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Missing
+            app_t3_shutdown(mut st, host)
+        }
+    }
+}
+
+test "Return on a chat that can't be used here looks again and never signs in" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, NotifyOut } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_blank")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = resolve_store_home("/synthetic", tmp)
+            t3w_settings_on(home)
+            for off in [true, false] {
+                if off is false { t3w_settings_on(home) }
+                let first = t3w_open(home, true)
+                let second = t3w_open(home, false)
+                assert second.live.t3.refusal == T3_MSG_LOCKED && second.chat.backend == AiBackend.T3Code && second.chat.turns.len() == 0
+                app_handle_key(mut second, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+                t3w_tick(mut second, 0)
+                assert second.live.t3.unseen.len() == 0 && second.live.t3.refusal == T3_MSG_LOCKED
+                if off {
+                    app_run_system_action(mut first, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+                    t3w_tick(mut first, 0)
+                }
+                app_t3_shutdown(mut first, host)
+                app_handle_key(mut second, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+                t3w_tick(mut second, 0)
+                assert app_t3_owns(second) && second.live.http.t3.auth is .None && HttpSimControl.requests().len() == 0
+                assert second.chat.backend == (if off { AiBackend.OpenCode } else { AiBackend.T3Code }) && chat_t3_empty_state(second.chat.server, "↵").headline != "T3 Code can’t be used here"
+                app_t3_shutdown(mut second, host)
+            }
+        }
+    }
+}
+
+test "a lost chat without a link can be dismissed, also after a restart" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            let lost = T3Row { grant_id: "ffeeddccbbaa99887766554433221100", kind: T3RowKind.Uncertain, request_id: "sb-1", created_s: 1 }
+            let other = T3Row { request_id: "sb-2", ..lost.clone() }
+            let linked = T3Row { request_id: "sb-3", thread_id: "thread-a", run_id: "run-1", link: T3T_LINK, ..lost.clone() }
+            st.live.http.t3.rows = [linked, lost, other]
+            // The one that can be opened comes first. Then the newest of the others.
+            for (left, label) in [(3u64, "Inspect"), (2, "Dismiss"), (1, "Dismiss")] {
+                app_ai_sync_server(mut st)
+                assert st.live.http.t3.rows.len() == left && chat_t3_empty_state(st.chat.server, "↵").hint_label == label
+                if label == "Dismiss" {
+                    app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
+                    assert st.live.http.t3.rows.len() == left && st.visible && st.overlay.toast.contains("no link")
+                }
+                app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+            }
+            assert st.live.http.t3.rows.len() == 0 && !st.chat.server.has_earlier_run && t3t_bodies().len() == 0
+            assert app_t3_disconnect_notice(st, T3RevokeEnd.Revoked, true) == ""
         }
     }
 }
