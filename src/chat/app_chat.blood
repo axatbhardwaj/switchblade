@@ -357,6 +357,12 @@ priv fn app_chat_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) need
     }
 }
 
+/// Return on an empty composer has something to do: a failed question, or a finished T3 Code answer nobody read.
+priv fn app_chat_can_retry(st: LauncherState) -> bool {
+    if st.chat.turns.len() == 0 || ChatState.is_live(st.chat) { return false }
+    st.chat.phase is ChatPhase.Failed || (st.chat.backend is AiBackend.T3Code && t3_net_end(st.live.http.t3, ChatState.session_id(st.chat)) == .Some(T3End.Unread))
+}
+
 priv fn app_chat_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     if st.chat.backend is AiBackend.T3Code {
         app_t3_retry(mut st, host, now_ns)
