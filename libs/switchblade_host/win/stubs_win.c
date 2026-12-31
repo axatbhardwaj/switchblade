@@ -83,3 +83,18 @@ uint64_t switchblade_mac_screen_capture_read(uint64_t host, uint8_t *buf, uint64
     (void)host; (void)buf; (void)cap;
     return 0u;
 }
+
+uint64_t switchblade_mac_t3_oauth_start(uint64_t host, uint64_t timeout_ms, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)timeout_ms; (void)buf; (void)cap;
+    return 0u;
+}
+
+uint64_t switchblade_mac_t3_oauth_poll(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0u;
+}
+
+uint64_t switchblade_mac_t3_oauth_cancel(uint64_t host) {
+    (void)host;
+    return 0u;
+}
