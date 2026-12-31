@@ -34,6 +34,7 @@ uint64_t switchblade_mac_t3_oauth_start(uint64_t host, uint64_t timeout_ms, uint
         int len = snprintf(rec, sizeof(rec), "%u\t%s\t%s\t%s", (unsigned)p.port, p.state, p.challenge, p.verifier);
         n = t3_oauth_put(buf, cap, rec, sizeof(rec), len);
         explicit_bzero(rec, sizeof(rec));
+        explicit_bzero(&p, sizeof(p));
         if (n == 0uLL) {
             sb_loopback_close(g_t3_oauth);
             g_t3_oauth = NULL;
