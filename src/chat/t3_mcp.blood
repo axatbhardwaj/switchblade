@@ -147,10 +147,10 @@ priv fn t3_decode(ev: HttpEvent, id: u64) -> T3Reply {
     }
 }
 
-/// True for the tools that are safe to repeat after a lost session. Launch and send never are.
+/// True for the tools that are safe to repeat after a lost session. Launch, send and organize never are.
 priv fn t3_tool_is_idempotent(tool: str) -> bool {
     match tool {
-        "orchestrator_capabilities" | "t3_thread_wait" | "t3_thread_read" | "t3_thread_list" | "t3_thread_interrupt" | "t3_thread_organize" => true
+        "orchestrator_capabilities" | "t3_thread_wait" | "t3_thread_read" | "t3_thread_list" | "t3_thread_interrupt" => true
         _ => false
     }
 }
