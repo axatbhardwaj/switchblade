@@ -11,7 +11,6 @@ pub enum T3Request {
 }
 
 /// Launcher-side T3 Code state next to the pure client.
-@derive(Copy)
 pub struct T3HostState {
     pub request: T3Request = T3Request.None
     /// The model list or connection state should be refreshed on the next tick.
@@ -19,6 +18,8 @@ pub struct T3HostState {
     pub revoke_retry_ns: u64 = 0
     /// Wall time at one monotonic instant, refreshed every tick.
     pub anchor: T3Clock = T3Clock { ns: 0, s: 0 }
+    /// Text a handoff gave back. It returns to the composer the next time Ask AI opens.
+    pub returned: str = ""
 }
 
 priv const T3_REVOKE_RETRY_NS: u64 = 60_000_000_000
@@ -202,7 +203,7 @@ priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
             T3Event.Acked { sid, model } => app_t3_apply_chat(mut st, sid, T3ChatChange.Acked { model: model.clone() }, now_ns)
             T3Event.Stopped { sid, note } => {
                 app_t3_apply_chat(mut st, sid, T3ChatChange.Stopped, now_ns)
-                if app_t3_is_shown(st, sid) { app_set_toast(mut st, if note.len() > 0 { note.clone() } else { "Stopped" }, now_ns) }
+                if app_t3_is_shown(st, sid) { app_set_toast(mut st, if note.len() > 0 { note.clone() } else if t3_net_end(st.live.http.t3, sid) == .Some(T3End.Unread) { "Stopped. Press ↵ to read the answer" } else { "Stopped" }, now_ns) }
             }
             T3Event.Uncertain { sid } => {
                 let link = t3_net_link(st.live.http.t3, sid)
