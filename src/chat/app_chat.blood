@@ -622,10 +622,7 @@ priv fn app_exec_chat_action(mut st: LauncherState, host: HostHandle, act_kind: 
                 st.dirty = true
             }
         }
-        RowActionKind.ChatNewThread => {
-            app_t3_dismiss_uncertain(mut st, host, now_ns)
-            app_chat_new_thread(mut st, host, now_ns)
-        }
+        RowActionKind.ChatNewThread => app_t3_new_thread(mut st, host, now_ns)
         RowActionKind.AiContinueInChat => app_ai_continue_in_chat(mut st, host, now_ns)
         RowActionKind.OcApprovePermission | RowActionKind.OcDenyPermission => {
             let sid = ChatState.session_id(st.chat)
