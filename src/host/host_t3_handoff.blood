@@ -6,10 +6,7 @@ priv fn app_t3_unsent_text(st: LauncherState, chat: ChatState) -> str {
     if !(chat.backend is AiBackend.T3Code) { return "" }
     if chat.held_prompt.len() > 0 { return chat.held_prompt.clone() }
     let n = chat.turns.len()
-    let sid = ChatState.session_id(chat)
-    // A first question that was refused never became an operation at all.
-    let refused = chat.phase is ChatPhase.Failed && !chat.session_created && (t3_op_index(st.live.http.t3, sid) is .None)
-    if n > 0 && (refused || t3_net_unsent(st.live.http.t3, sid)) { chat.turns[n - 1].user_prompt.clone() } else { "" }
+    if n > 0 && t3_net_fate(st.live.http.t3, ChatState.session_id(chat)) == .Some(T3Fate.NotRun) { chat.turns[n - 1].user_prompt.clone() } else { "" }
 }
 
 /// The newest uncertain thread with a link, so a blank chat can still open it after a restart.
