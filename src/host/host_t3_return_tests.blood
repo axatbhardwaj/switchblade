@@ -261,3 +261,23 @@ test "replacing a chat says when a waiting question goes with it" {
         }
     }
 }
+
+test "every model the picker accepts is there after a restart, or the choice isn't changed" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let long = std.text.repeat("m", 196)
+            for id in [long.clone(), "${long}m", std.text.repeat("m", 5_000), "Example \"quoted\" model", "back\\slash", "tab\tinside", "plain"] {
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                st.overrides.t3_model = "codex/example-codex#high"
+                let ref_str = "acct/$id"
+                app_chat_picker_apply(mut st, host, OcModelChoice { ref_str: ref_str.clone(), title: "Example" }, now)
+                let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides))
+                assert back.t3_model == st.overrides.t3_model && back.t3_model.len() > 0
+                assert st.overrides.t3_model == ref_str || (st.overrides.t3_model == "codex/example-codex#high" && st.overlay.toast.contains("can't be saved"))
+                assert ref_str.len() > 1_000 || id.contains("\t") || st.overrides.t3_model == ref_str
+            }
+        }
+    }
+}
