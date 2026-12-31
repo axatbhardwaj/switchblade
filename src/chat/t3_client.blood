@@ -128,8 +128,10 @@ priv fn t3_put(mut s: T3NetState, move op: T3Op, detached: bool) {
 /// Advance every operation: check deadlines, then send whatever each one needs next.
 priv fn t3_drive_all(mut s: T3NetState, now: T3Clock, mut out: Vec<T3Effect>) {
     let sids: Vec<str> = []
+    // A thread just seen to be only ours goes first: the look counts only now, and its answer freed a slot.
+    for d in s.detached { if d.op.sole_ns == now.ns { sids.push(d.op.sid.clone()) } }
     for op in s.ops { sids.push(op.sid.clone()) }
-    for d in s.detached { sids.push(d.op.sid.clone()) }
+    for d in s.detached { if d.op.sole_ns != now.ns { sids.push(d.op.sid.clone()) } }
     for sid in sids {
         if t3_take(mut s, sid, 0) is .Some((op, detached)) {
             t3_check_deadlines(mut s, mut op, detached, now, mut out)
