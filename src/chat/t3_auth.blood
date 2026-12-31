@@ -18,6 +18,8 @@ priv fn t3_abandon_sign_in(mut s: T3NetState, mut out: Vec<T3Effect>) {
     for id in stale { t3_drop_wire(mut s, id, mut out) }
 }
 
+priv const T3_MSG_SIGN_IN_BUSY: str = "Switchblade is busy with other requests. Try again."
+
 /// Begin a sign-in on a running loopback listener. A queued revoke goes out first.
 priv fn t3_net_connect(mut s: T3NetState, move flow: T3OAuthFlow, grant_id: str) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
@@ -77,7 +79,7 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
                 s.auth = .Some(auth)
                 s.events.push(T3Event.OpenBrowser { url })
             } else {
-                t3_net_connect_failed(mut s, if reply is T3Reply.Unreachable { "T3 Code isn't running" } else { "T3 Code refused the sign-in request" })
+                t3_net_connect_failed(mut s, if reply is T3Reply.NotSent { T3_MSG_SIGN_IN_BUSY } else if reply is T3Reply.Unreachable { "T3 Code isn't running" } else { "T3 Code refused the sign-in request" })
             }
         }
         T3WireKind.Token => {
@@ -97,18 +99,19 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
                         t3_sweep(mut s, mut out)
                     }
                     .Err(msg) => {
-                        t3_revoke_issued(mut s, auth.client_id, value, mut out)
                         t3_net_connect_failed(mut s, msg)
+                        if !t3_revoke_issued(mut s, auth.client_id, value, mut out) { t3_note_unknown_access(mut s) }
                     }
                 }
-            } else { t3_net_connect_failed(mut s, "T3 Code didn't complete the sign-in") }
+            } else {
+                t3_net_connect_failed(mut s, if reply is T3Reply.NotSent { T3_MSG_SIGN_IN_BUSY } else { "T3 Code didn't complete the sign-in" })
+                if t3_may_have_issued(ev) { t3_note_unknown_access(mut s) }
+            }
         }
         T3WireKind.StrayToken => {
             // `sid` carries the client id the sign-in had registered.
-            if reply is T3Reply.Data { value } { t3_revoke_issued(mut s, wire.sid, value, mut out) }
-            else if !(ev.kind is HttpEventKind.Response) || ev.status >= 500 {
-                s.events.push(T3Event.Notice { msg: "A cut-off sign-in may have left an access behind. Check T3 Code → Settings → Sharing & access" })
-            }
+            let revoked = if reply is T3Reply.Data { value } { t3_revoke_issued(mut s, wire.sid, value, mut out) } else { false }
+            if !revoked && t3_may_have_issued(ev) { t3_note_unknown_access(mut s) }
         }
         T3WireKind.Revoke => t3_finish_disconnect(mut s, if ev.kind is HttpEventKind.Response && ev.status == 200 { T3RevokeEnd.Revoked } else { T3RevokeEnd.Queued }, mut out)
         T3WireKind.RevokeQueued => if ev.kind is HttpEventKind.Response && ev.status == 200 {
@@ -118,21 +121,36 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
             t3_touch_revokes(mut s, mut out)
             // The stored grant may have been kept as this revoke's only copy.
             if !s.grant.is_set() { out.push(T3Effect.SaveGrant) }
+        } else if s.revokes_dirty && !s.revoke_told {
+            s.revoke_told = true
+            s.events.push(T3Event.Notice { msg: "An access to T3 Code couldn't be revoked or noted down for later. Revoke Switchblade in T3 Code → Settings → Sharing & access", act: true })
         }
         _ => ()
     }
 }
 
-/// Revoke a token the server issued and Switchblade won't use.
-priv fn t3_revoke_issued(mut s: T3NetState, client_id: str, value: std.json.Value, mut out: Vec<T3Effect>) {
+/// The server may have issued a token in an answer nobody could read.
+priv fn t3_may_have_issued(ev: HttpEvent) -> bool {
+    if ev.kind is HttpEventKind.Error { return ev.meta != "not_sent" && ev.meta != "no_curl" }
+    ev.status < 400 || ev.status >= 500
+}
+
+priv fn t3_note_unknown_access(mut s: T3NetState) {
+    s.events.push(T3Event.Notice { msg: "The sign-in was cut off and may have left an access behind. Check T3 Code → Settings → Sharing & access", act: true })
+}
+
+/// Revoke a token the server issued and Switchblade won't use. False when the answer holds none to revoke.
+priv fn t3_revoke_issued(mut s: T3NetState, client_id: str, value: std.json.Value, mut out: Vec<T3Effect>) -> bool {
     let token = json_str(value, "access_token")
-    if !t3_secret_ok(token) || !t3_secret_ok(client_id) { return () }
+    if !t3_secret_ok(token) || !t3_secret_ok(client_id) { return false }
     t3_queue_revoke(mut s, T3Grant { client_id: client_id.clone(), access_token: token }, mut out)
     t3_retry_revokes(mut s, mut out)
+    true
 }
 
 priv fn t3_touch_revokes(mut s: T3NetState, mut out: Vec<T3Effect>) {
     s.revokes_dirty = true
+    s.revoke_told = false
     out.push(T3Effect.SaveRevokes)
 }
 
