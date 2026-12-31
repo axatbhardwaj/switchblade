@@ -22,6 +22,10 @@ pub struct T3HostState {
     pub returned: str = ""
     /// The conversation whose uncertain question Return already warned about.
     pub warned_sid: str = ""
+    /// The lock this process holds on T3 Code's state, or -1. While it couldn't get it, `refusal` says why.
+    pub lock: i32 = -1
+    pub refusal: str = ""
+    pub claim_due_ns: u64 = 0
 }
 
 priv const T3_REVOKE_RETRY_NS: u64 = 60_000_000_000
@@ -95,14 +99,20 @@ priv fn app_t3_on_http(mut st: LauncherState, host: HostHandle, wire_id: u64, ev
 
 // --- Lifecycle ---
 
-/// Load the stored sign-in and thread list, and take over threads an earlier process left behind.
+/// Set up at start. The private files are touched only when T3 Code is on or left something behind.
 priv fn app_t3_init(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if !st.is_live() || !st.platform.is_linux() { return () }
     app_t3_set_anchor(mut st, now_ns)
     st.live.http.t3.nonce = t3_random_id()
     st.live.http.t3.saved_model = st.overrides.t3_model.clone()
-    let stored = app_t3_load_files(mut st)
+    if app_t3_on(st) || t3_has_files(st.home) { let _ = app_t3_claim(mut st, host, now_ns) }
     app_ai_sync_command(mut st)
+    app_ai_claim_chat(mut st)
+}
+
+/// Load the stored sign-in and thread list, and take over threads an earlier process left behind.
+priv fn app_t3_load(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    let stored = app_t3_load_files(mut st)
     let clock = app_t3_clock(st, now_ns)
     // Settings that couldn't be read don't mean T3 Code was switched off.
     if !app_t3_on(st) && !st.overrides.read_failed && stored is .Some(old) {
@@ -114,11 +124,10 @@ priv fn app_t3_init(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     }
     if app_t3_on(st) {
         if stored is .Some(grant) { st.live.http.t3.grant = grant.clone() }
-        st.live.http.t3.conn = if st.live.http.t3.grant.is_live(clock.s) { T3Conn.Ready } else { T3Conn.AuthRequired }
+        t3_set_conn(mut st.live.http.t3, if st.live.http.t3.grant.is_live(clock.s) { T3Conn.Ready } else { T3Conn.AuthRequired })
         // Due at once: the first tick sweeps.
         if st.live.http.t3.rows.len() > 0 { st.live.http.t3.sweep_due_ns = 1 }
     }
-    app_ai_claim_chat(mut st)
 }
 
 /// Run queued commands, the sign-in listener, timers and the revoke queue.
@@ -132,12 +141,15 @@ priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
         st.live.http.t3.searched = ""
     }
     if st.live.http.t3.nonce.len() == 0 { st.live.http.t3.nonce = t3_random_id() }
+    if st.live.t3.refusal.len() > 0 && app_t3_on(st) && now_ns >= st.live.t3.claim_due_ns { let _ = app_t3_claim(mut st, host, now_ns) }
     let request = st.live.t3.request
     st.live.t3.request = T3Request.None
     match request {
         T3Request.None => ()
         T3Request.Connect => app_t3_start_connect(mut st, host, clock)
-        T3Request.Disconnect => {
+        T3Request.Disconnect => if st.live.t3.refusal.len() > 0 && !app_t3_claim(mut st, host, now_ns) && app_t3_locked_out(st) {
+            app_t3_tell(mut st, host, st.live.t3.refusal.clone(), true, now_ns)
+        } else {
             if st.live.http.t3.auth is .Some { T3OAuth.cancel(host) }
             app_t3_keep_unsent(mut st)
             let effs = t3_net_disconnect(mut st.live.http.t3, clock)
@@ -174,17 +186,19 @@ priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
 }
 
 /// Local requests end with the process; the thread list on disk lets the next start clean up.
-priv fn app_t3_shutdown(mut st: LauncherState, host: HostHandle) needs { Http, T3OAuth } {
+priv fn app_t3_shutdown(mut st: LauncherState, host: HostHandle) needs { Http, T3OAuth, std.sys.Fs } {
     if !st.is_live() { return () }
     let wires = std.mem.take(mut st.live.http.t3.wires)
     for w in wires { app_t3_cancel_wire(mut st.live.http, host, w.id) }
     if st.live.http.t3.auth is .Some { T3OAuth.cancel(host) }
+    app_t3_disown(mut st)
 }
 
 @budget(max_heap_allocs: 0)
 priv fn app_t3_next_wait_ms(st: LauncherState, now_ns: u64) -> u64 {
     if !(st.live.t3.request is T3Request.None) || st.live.t3.probe || st.live.http.t3.events.len() > 0 { return 1 }
     let wait = t3_net_next_wait_ms(st.live.http.t3, now_ns)
+    if st.live.t3.refusal.len() > 0 && app_t3_on(st) { wait = std.num.min(wait, occ_due_ms(st.live.t3.claim_due_ns, now_ns)) }
     if st.live.http.t3.revokes.len() > 0 { std.num.min(wait, occ_due_ms(st.live.t3.revoke_retry_ns, now_ns)) } else { wait }
 }
 
@@ -212,7 +226,10 @@ priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
                 let link = t3_net_link(st.live.http.t3, sid)
                 app_t3_apply_chat(mut st, sid, T3ChatChange.Uncertain { msg: t3_uncertain_text(link.len() > 0, st.platform) }, now_ns)
             }
-            T3Event.Status => app_ai_sync_server(mut st)
+            T3Event.Status => {
+                app_ai_sync_server(mut st)
+                if st.chat.backend is AiBackend.T3Code && st.chat.phase is ChatPhase.Failed { st.chat.error_hint = app_t3_error_hint(st, ChatState.session_id(st.chat)) }
+            }
             T3Event.OpenBrowser { url } => if open_url_opened(url) {
                 app_set_toast(mut st, "Approve Switchblade in your browser", now_ns)
             } else {
@@ -400,6 +417,11 @@ priv fn app_t3_dispatch(mut st: LauncherState, host: HostHandle, sent: str, now_
     ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
     st.dirty = true
     if !st.is_live() { return () }
+    if st.live.t3.refusal.len() > 0 {
+        st.chat.phase = ChatPhase.Failed
+        st.chat.error_msg = st.live.t3.refusal.clone()
+        return ()
+    }
     let clock = app_t3_clock(st, now_ns)
     let ask = T3Ask { sid: ChatState.session_id(st.chat), title: app_chat_title_from(st.chat.turns), prompt: sent.clone() }
     let (ok, effs) = t3_net_ask(mut st.live.http.t3, ask, clock)
@@ -428,6 +450,12 @@ priv fn app_t3_reread(mut st: LauncherState, host: HostHandle, now_ns: u64) need
 priv fn app_t3_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     let n = st.chat.turns.len()
     if n == 0 || ChatState.is_live(st.chat) { return () }
+    if st.is_live() && st.live.t3.refusal.len() > 0 {
+        // The next tick tries to take over. Then Return asks.
+        st.live.t3.claim_due_ns = 0
+        app_set_toast(mut st, st.live.t3.refusal.clone(), now_ns)
+        return ()
+    }
     if st.is_live() {
         match st.live.http.t3.conn {
             // Return starts the sign-in, or starts it over when its browser tab is gone. The chat waits.
