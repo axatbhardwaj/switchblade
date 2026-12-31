@@ -6,10 +6,10 @@ namespace switchblade
 @derive(Copy, Eq)
 enum T3Card { Blank, Unsent, Launching, Running, Held, Reading, Answered, Unread, Empty, WaitingSend, NotSent, Uncertain }
 @derive(Copy, Eq)
-enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect }
+enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect, OutageReturn, BusyPicker, TimeLimit, AskFromRoot }
 
 priv const T3H_CARDS: Vec<T3Card> = [T3Card.Blank, T3Card.Unsent, T3Card.Launching, T3Card.Running, T3Card.Held, T3Card.Reading, T3Card.Answered, T3Card.Unread, T3Card.Empty, T3Card.WaitingSend, T3Card.NotSent, T3Card.Uncertain]
-priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect]
+priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect, T3Act.OutageReturn, T3Act.BusyPicker, T3Act.TimeLimit, T3Act.AskFromRoot]
 
 priv fn t3h_card_name(c: T3Card) -> str {
     match c {
@@ -50,13 +50,28 @@ priv fn t3h_act_name(a: T3Act) -> str {
         T3Act.EscReturn => "esc, then return"
         T3Act.OutageDisconnect => "disconnect after an outage"
         T3Act.AuthLostDisconnect => "disconnect after losing the sign-in"
+        T3Act.OutageReturn => "return after an outage"
+        T3Act.BusyPicker => "return after a failed model list"
+        T3Act.TimeLimit => "time limit"
+        T3Act.AskFromRoot => "ask from Root after a handoff"
+    }
+}
+
+/// Stopping… shows exactly while a run is being stopped, in the open chat and in one set aside.
+priv fn t3h_check_stopping(st: LauncherState, mut x: T3Table) {
+    for op in st.live.http.t3.ops {
+        let on = op.phase is T3Phase.Stopping
+        if ChatState.session_id(st.chat) == op.sid && st.chat.stopping != on { x.bad.push("Stopping shows the wrong thing") }
+        if st.live.ai.stash is .Some(c) && ChatState.session_id(c) == op.sid && c.stopping != on { x.bad.push("Stopping shows the wrong thing in the set-aside chat") }
     }
 }
 
 /// Give the oldest open request `ev`, or the healthy answer. False when nothing is open.
 priv fn t3h_answer(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mut x: T3Table, forced: Option<HttpEvent>, now: u64) -> bool needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    for w in st.live.http.t3.wires {
-        if !w.sent { continue }
+    let sent: Vec<T3Wire> = []
+    for w in st.live.http.t3.wires { if w.sent { sent.push(w.clone()) } }
+    if x.order is T3Order.Newest { sent.reverse() }
+    for w in sent {
         let req_id: u64 = 0
         for p in st.live.http.active { if p.owner is HttpOwner.T3Code { wire_id } && wire_id == w.id { req_id = p.req_id } }
         if req_id == 0 { return false }
@@ -68,6 +83,7 @@ priv fn t3h_answer(mut st: LauncherState, mut vs: LauncherViewState, host: HostH
         HttpSimControl.push_event(ev, false)
         app_http_on_ready(mut st, mut vs, host, now)
         app_t3_tick(mut st, host, now)
+        t3h_check_stopping(st, mut x)
         return true
     }
     false
@@ -186,6 +202,34 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
             for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
             app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
         }
+        T3Act.OutageReturn => {
+            for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        }
+        // The picker's own request fails while the question is still on its way.
+        T3Act.BusyPicker => {
+            if aside { return [] }
+            st.live.t3.probe = true
+            app_t3_tick(mut st, host, now)
+            x.order = T3Order.Newest
+            if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(503, "{}", "")), now) { return [] }
+            x.order = T3Order.Oldest
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        }
+        T3Act.TimeLimit => {
+            app_t3_tick(mut st, host, now + 121_000_000_000)
+            st.live.t3.anchor.ns = now
+        }
+        T3Act.AskFromRoot => {
+            if aside || card is T3Card.Blank { return [] }
+            app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
+            if st.visible { return [] }
+            app_summon(mut st, mut vs, host, now)
+            app_set_query_plain(mut st, "? Something new")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            if follow && !st.query.contains("And then?") { bad.push("asking from Root lost the returned text") }
+            if t3h_asked("Something new") > 1 || st.chat.turns.len() != 1 { bad.push("the Root question went wrong") }
+        }
         T3Act.AuthLostDisconnect => {
             if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return [] }
             app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
@@ -228,7 +272,10 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
     if t3h_asked("And then?") > 1 { bad.push("the follow-up went out twice") }
     let finished = card is T3Card.Reading || card is T3Card.Answered || card is T3Card.Unread || card is T3Card.Empty || card is T3Card.WaitingSend || card is T3Card.NotSent
     if finished && t3h_asked("Why?") != first { bad.push("a finished question was asked again") }
-    if !(card is T3Card.Uncertain) && !(act is T3Act.Offline) && t3h_asked("Why?") > 1 { bad.push("a question was asked twice") }
+    // Only pressing Return twice may repeat a question that may have run.
+    if !(act is T3Act.ReturnTwice) && t3h_asked("Why?") > 1 { bad.push("a question was asked twice") }
+    t3h_check_stopping(st, mut x)
+    for b in x.bad { bad.push(b.clone()) }
     let quiet_act = act is T3Act.Nothing || act is T3Act.Translate || act is T3Act.Close || act is T3Act.Dismiss || act is T3Act.Connect
     if quiet_act && !(card is T3Card.Held) && x.stopped { bad.push("a run was stopped that nobody asked to stop") }
     let auth = act is T3Act.AuthLost || act is T3Act.SigningIn
@@ -236,7 +283,9 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
     if st.chat.stopping { bad.push("the open chat stays in Stopping") }
     if st.live.ai.stash is .Some(c) && (c.stopping || ChatState.is_live(c)) { bad.push("the set-aside chat stays busy") }
     if st.live.http.t3.detached.len() > 0 { bad.push("cleanup never ends") }
-    if !(card is T3Card.Uncertain) && !off && st.live.http.t3.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain }) { bad.push("a thread turned uncertain without a cause") }
+    // A stop that was already waiting can run out of time.
+    let late = card is T3Card.Held && act is T3Act.TimeLimit
+    if !(card is T3Card.Uncertain) && !late && !off && st.live.http.t3.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain }) { bad.push("a thread turned uncertain without a cause") }
     // However Return was reached, a finished answer is on screen now. Esc on an idle chat leaves it.
     let reads = act is T3Act.Return || act is T3Act.ReturnTwice || act is T3Act.EscReturn
     if reads && !aside && st.mode is ViewMode.Chat && (card is T3Card.Reading || card is T3Card.Unread) && !ChatState.has_assistant_text(st.chat) { bad.push("Return didn't show the answer") }
