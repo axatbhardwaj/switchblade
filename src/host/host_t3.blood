@@ -105,10 +105,17 @@ priv fn app_t3_on_http(mut st: LauncherState, host: HostHandle, wire_id: u64, ev
 
 // --- Lifecycle ---
 
+/// Before a frame handles its events: after a long idle neither the clock nor the ownership is fresh.
+priv fn app_t3_wake(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.is_live() { return () }
+    app_t3_set_anchor(mut st, now_ns)
+    app_t3_watch_ownership(mut st, host, now_ns)
+}
+
 /// Run queued commands, the sign-in listener, timers and the revoke queue.
 priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
     if !st.is_live() { return () }
-    app_t3_set_anchor(mut st, now_ns)
+    app_t3_wake(mut st, host, now_ns)
     let clock = app_t3_clock(st, now_ns)
     // Overrides can be edited outside the picker.
     if st.live.http.t3.saved_model != st.overrides.t3_model {
@@ -116,7 +123,6 @@ priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
         st.live.http.t3.searched = ""
     }
     if st.live.http.t3.nonce.len() == 0 { st.live.http.t3.nonce = t3_random_id() }
-    app_t3_watch_ownership(mut st, host, now_ns)
     let request = st.live.t3.request
     st.live.t3.request = T3Request.None
     match request {
