@@ -86,9 +86,9 @@ pub struct T3Op {
     pub interrupted: bool = false
     /// The approval pill on screen, or "".
     pub pill: str = ""
-    /// Our runs on this thread, and whether its own list just showed no others. Only then is it settled.
+    /// Our runs on this thread, and when its own list last showed no others. Only right then is it settled.
     pub runs: u64 = 0
-    pub sole: bool = false
+    pub sole_ns: u64 = 0
     pub wire: u64 = 0
     pub started_ns: u64 = 0
     pub approval_ns: u64 = 0
