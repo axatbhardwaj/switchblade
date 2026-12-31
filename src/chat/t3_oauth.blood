@@ -232,7 +232,7 @@ priv fn t3_ledger_decode(raw: str) -> Option<Vec<T3Row>> {
         let created_s = created.to_i64()
         if !t3_grant_id_ok(c[0]) || !t3_id_ok(c[2]) || !t3_blank_or_id(c[3]) || !t3_blank_or_id(c[4]) || !t3_blank_or_id(c[5]) { return .None }
         if c[6].len() > 0 && !t3_link_ok(c[6]) { return .None }
-        if (kind is T3RowKind.Active || kind is T3RowKind.PendingSend) && c[3].len() == 0 { return .None }
+        if (kind is T3RowKind.Active || kind is T3RowKind.PendingSend || c[6].len() > 0) && c[3].len() == 0 { return .None }
         out.push(T3Row {
             grant_id: c[0].clone(), kind, request_id: c[2].clone(), thread_id: c[3].clone(),
             prev_run_id: c[4].clone(), run_id: c[5].clone(), link: c[6].clone(), created_s, runs,
