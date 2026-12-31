@@ -601,6 +601,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
     app_prefetch_menu_items(mut st, vs.hover_row, host)
     app_chat_check_idle_reset(mut st, host, latest_t)
     app_oc_tick(mut st, host, latest_t)
+    app_t3_tick(mut st, host, latest_t)
     app_tick_clocks(mut st, host, now_epoch_s(), latest_t)
     app_hyperkey_tick(mut st, host, latest_t)
     app_gif_tick(mut st)
@@ -646,7 +647,8 @@ pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewSta
     app_watch_stop(mut st, host)
     if close_host && st.rt.ctl_started { host_ctl_stop(host) }
     app_oc_shutdown(mut st, host)
-    if st.chat.session_created && !ChatState.is_adopted(st.chat) {
+    app_t3_shutdown(mut st, host)
+    if st.chat.session_created && !ChatState.is_adopted(st.chat) && st.chat.backend is AiBackend.OpenCode {
         let sid = ChatState.session_id(st.chat)
         app_oc_delete(mut st, host, sid)
     }
