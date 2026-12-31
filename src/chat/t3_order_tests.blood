@@ -306,3 +306,37 @@ test "a token Switchblade can't use is revoked, not dropped" {
     let sent = t3t_sends(t3_net_on_http(mut s, wire, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-narrow\",\"expires_in\":2592000,\"scope\":\"orchestration:read\"}", ""), t3t_at(30)))
     assert sent.len() == 1 && sent[0].1.contains("token=token-narrow") && !s.grant.is_set() && s.conn == T3Conn.Disconnected
 }
+
+test "a sign-in whose answer never came says where to look" {
+    for (reply, unknown) in [("timeout", true), ("dropped", true), ("server error", true), ("unreadable", true), ("no token", true), ("refused", false), ("never left", false)] {
+        let s = T3NetState {}
+        t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
+        let (wire, _) = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))[0]
+        s.events = []
+        let _ = t3_net_on_http(mut s, wire, match reply {
+            "timeout" => HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
+            "dropped" => HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }
+            "never left" => HttpEvent { kind: HttpEventKind.Error, meta: "not_sent" }
+            "server error" => t3t_http(502, "", "")
+            "unreadable" => t3t_http(200, "{\"access_tok", "")
+            "no token" => t3t_http(200, "{}", "")
+            _ => t3t_http(400, "{\"error\":\"invalid_grant\"}", "")
+        }, t3t_at(30))
+        assert s.conn == T3Conn.Disconnected
+        assert s.events.any(|e: T3Event| -> bool { e is T3Event.Notice { msg, .. } && msg.contains("Sharing & access") }) == unknown
+    }
+}
+
+test "a thread deleted in T3 Code leaves nothing behind" {
+    // Deleted before the stop, or between the stop and filing it away.
+    for at_stop in [true, false] {
+        let s = t3t_ready()
+        let _ = t3t_running(mut s)
+        let (intr, _) = t3t_call(t3_net_detach(mut s, T3T_SID, false, t3t_at(100)), "t3_thread_interrupt")
+        if at_stop { let _ = t3t_refuse(mut s, intr, "thread_not_found", 110) } else {
+            let (look, _) = t3t_call(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"no_active_run\"}", 110), "t3_thread_read")
+            let _ = t3t_refuse(mut s, look, "thread_not_found", 120)
+        }
+        assert s.rows.len() == 0 && s.detached.len() == 0
+    }
+}
