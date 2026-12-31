@@ -79,3 +79,10 @@ test "private files are 0600 in a 0700 folder and never read through a symlink" 
         }
     }
 }
+
+test "a ledger time outside the calendar is damage, not a reason to prune" {
+    let row = T3Row { grant_id: T3T_GRANT_ID, request_id: "sb-1", created_s: 42 }
+    for bad in ["18446744073709551615", "9223372036854775807", "253402300801"] {
+        assert t3_ledger_decode(std.text.replace(t3_ledger_encode([row.clone()]), "\t42\n", "\t$bad\n")) is .None
+    }
+}
