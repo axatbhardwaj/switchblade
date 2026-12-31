@@ -244,6 +244,27 @@ test "another run's pending request never pauses this one" {
     assert t3t_call(t3_net_tick(mut s, t3t_at(120_000)), "t3_thread_interrupt").1.contains("\"runId\":\"run-1\"")
 }
 
+test "an approval pill clears when its run is moved, or when only another run still waits" {
+    for moved in [true, false] {
+        let s = t3t_ready()
+        let chat = t3t_chat()
+        let wait = t3t_running(mut s)
+        let (scan, _) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 5_000), "t3_thread_read")
+        let (poll, _) = t3t_call(t3t_answer(mut s, scan, "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-1\",\"position\":9,\"status\":\"waiting\"}]}", 5_001), "t3_thread_wait")
+        let _ = t3t_apply(mut s, mut chat, 5_001)
+        assert ChatState.needs_permission(chat)
+        if moved {
+            assert t3t_sends(t3t_answer(mut s, poll, t3t_status("run-7", "running"), 5_002)).len() == 0 && t3t_is_uncertain(s)
+        } else {
+            let (again, _) = t3t_call(t3t_answer(mut s, poll, T3T_SLICE, 5_002), "t3_thread_read")
+            let _ = t3t_call(t3t_answer(mut s, again, "{\"thread\":{\"pendingRequestCount\":1},\"earlierPosition\":null,\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-7\",\"position\":20,\"status\":\"waiting\"}]}", 5_003), "t3_thread_wait")
+            assert s.ops[0].phase == T3Phase.Running
+        }
+        let _ = t3t_apply(mut s, mut chat, 5_003)
+        assert !ChatState.needs_permission(chat)
+    }
+}
+
 test "ends in T3 Code clear the approval and say what happened" {
     for (status, phase, word) in [("interrupted", ChatPhase.WaitingFirstToken, ""), ("failed", ChatPhase.Failed, "failed"), ("cancelled", ChatPhase.Failed, "cancelled"), ("rolled_back", ChatPhase.Failed, "rolled back")] {
         let s = t3t_ready()
