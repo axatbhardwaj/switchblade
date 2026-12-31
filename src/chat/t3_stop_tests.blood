@@ -220,7 +220,11 @@ test "an uncertain thread is forgotten only when the user dismisses it, and neve
 
 test "a long thread list is swept a few at a time and still finishes" {
     let s = t3t_ready()
-    for i in 0..20u64 { s.rows.push(t3t_row(T3RowKind.Active, T3T_GRANT_ID, "n$i", 60)) }
+    for i in 0..20u64 {
+        let row = t3t_row(T3RowKind.Active, T3T_GRANT_ID, "n$i", 60)
+        row.runs = 1
+        s.rows.push(row)
+    }
     s.sweep_due_ns = 1
     let open = t3t_sends(t3_net_tick(mut s, t3t_at(10)))
     assert open.len() == T3_MAX_CLEANUP
@@ -233,10 +237,11 @@ test "a long thread list is swept a few at a time and still finishes" {
         ms = ms + 2_000
         let payload = "{}"
         for r in s.rows { if body.contains("\"${r.thread_id}\"") { payload = "{\"threadId\":\"${r.thread_id}\",\"runId\":\"${r.run_id}\",\"status\":\"completed\"}" } }
+        if body.contains("t3_thread_read") { for r in s.rows { if body.contains("\"${r.thread_id}\"") { payload = "{\"recentRuns\":[{\"runId\":\"${r.run_id}\",\"ordinal\":1,\"status\":\"completed\"}]}" } } }
         for (w, b) in t3t_sends(t3t_answer(mut s, wire, payload, ms)) { open.push((w, b.clone())) }
         assert s.wires.len() <= T3_MAX_CLEANUP
     }
-    assert s.rows.len() == 0 && s.detached.len() == 0 && rounds == 40
+    assert s.rows.len() == 0 && s.detached.len() == 0 && rounds == 60
 }
 
 priv fn t3t_row(kind: T3RowKind, grant: str, id: str, age_s: i64) -> T3Row {
