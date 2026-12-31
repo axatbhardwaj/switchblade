@@ -139,6 +139,7 @@ priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
         T3Request.Connect => app_t3_start_connect(mut st, host, clock)
         T3Request.Disconnect => {
             if st.live.http.t3.auth is .Some { T3OAuth.cancel(host) }
+            app_t3_keep_unsent(mut st)
             let effs = t3_net_disconnect(mut st.live.http.t3, clock)
             app_t3_run_effects(mut st, host, move effs, clock)
         }
@@ -357,8 +358,24 @@ priv fn app_t3_submit(mut st: LauncherState, host: HostHandle, prompt: str, now_
     app_t3_ask_now(mut st, host, prompt, now_ns)
 }
 
-/// Send the waiting follow-up once its thread stopped, on a new thread when the old one is uncertain.
+/// Send a waiting follow-up once its run stopped, from the open chat or one set aside under an AI Command result.
 priv fn app_t3_pump_held(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    app_t3_pump_open(mut st, host, now_ns)
+    let aside = match st.live.ai.stash {
+        .Some(c) => if c.backend is AiBackend.T3Code && c.held_prompt.len() > 0 && !c.stopping && !ChatState.is_live(c) { c.clone() } else { return () }
+        .None => return ()
+    }
+    // The question belongs to the chat underneath, so that one is the open chat while it goes out.
+    let shown = st.chat.clone()
+    st.live.ai.stash = .None
+    st.chat = aside
+    app_t3_pump_open(mut st, host, now_ns)
+    st.live.ai.stash = .Some(st.chat.clone())
+    st.chat = shown
+}
+
+/// On a new thread when the old one is uncertain.
+priv fn app_t3_pump_open(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     if !(st.chat.backend is AiBackend.T3Code) || st.chat.held_prompt.len() == 0 || st.chat.stopping || ChatState.is_live(st.chat) { return () }
     let prompt = std.mem.take(mut st.chat.held_prompt)
     let moved = !app_t3_chat_usable(st)
