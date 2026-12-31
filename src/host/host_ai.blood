@@ -31,6 +31,17 @@ priv fn app_ai_claim_chat(mut st: LauncherState) {
     if app_ai_chat_is_blank(st) && st.chat.backend != want { app_ai_bind_chat(mut st, want) }
 }
 
+/// Ask AI is opening: settle whose chat it is, and bring back text a handoff returned.
+priv fn app_ai_enter_chat(mut st: LauncherState) {
+    app_ai_claim_chat(mut st)
+    if st.chat.backend is AiBackend.OpenCode {
+        st.chat.configured_model = st.overrides.ai_model.clone()
+        return ()
+    }
+    app_ai_sync_server(mut st)
+    if st.query.len() == 0 && st.live.t3.returned.len() > 0 { app_set_query_plain(mut st, std.mem.take(mut st.live.t3.returned)) }
+}
+
 /// Refresh the open chat's server status and saved model from the backend that owns it.
 priv fn app_ai_sync_server(mut st: LauncherState) {
     if st.chat.backend is AiBackend.OpenCode {
