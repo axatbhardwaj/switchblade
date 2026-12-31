@@ -127,6 +127,18 @@ test "highlighted text never reaches T3 Code, by Tab, Return, fallback, retry or
     }
 }
 
+test "the last gate before sending drops highlighted text on its own" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let st = t3t_launcher(ViewMode.Chat)
+            st.chat.ctx = ContextAttachment { status: AxStatus.Ready, app_name: "Example", selected_text: T3T_SECRET_SELECTION, attached: true }
+            app_chat_submit(mut st, HostHandle { raw: 0 }, "Why?", std.sys.Clock.now())
+            let bodies = t3t_bodies()
+            assert bodies.any(|b: str| -> bool { b.contains("t3_thread_launch") }) && !bodies.any(|b: str| -> bool { b.contains(T3T_SECRET_SELECTION) })
+        }
+    }
+}
+
 test "text the user attaches on purpose shows a chip and is sent" {
     provide { std.sys.Host, AppTest } {
         provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim } {
