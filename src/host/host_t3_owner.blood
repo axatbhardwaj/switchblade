@@ -9,7 +9,7 @@ priv const T3_CLAIM_RETRY_NS: u64 = 5_000_000_000
 /// How often the owner looks whether its folder and lock are still the ones on disk.
 priv const T3_OWNER_CHECK_NS: u64 = 200_000_000
 priv const T3_MSG_LOCKED: str = "T3 Code is in use by another Switchblade. Quit that one, then press ↵ to try again."
-priv const T3_MSG_FOLDER: str = "Switchblade's config folder can't be made private, so T3 Code stays off. It has to be a real folder that you own."
+priv const T3_MSG_FOLDER: str = "Switchblade's config folder can't hold private files, so T3 Code stays off. It has to be a real folder that you own, without a very long path."
 priv const T3_MSG_LOCK_FILE: str = "Switchblade can't use t3.lock in its config folder, so T3 Code stays off. Delete that file, then try again."
 priv const T3_MSG_REPLACED: str = "Switchblade's config folder was replaced while it was running. Restart Switchblade to use T3 Code."
 
@@ -54,11 +54,16 @@ priv fn app_t3_claim(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bo
     st.live.t3.leftovers = false
     st.overrides.t3_owner = true
     // The last owner may have connected, disconnected or picked a model since these settings were read.
-    if !st.overrides.read_failed && host_read_config(st.home, "overrides.tsv") is ConfigRead.Text { text } {
-        let disk = OverrideStore.decode_tsv(text)
-        st.overrides.t3_enabled = disk.t3_enabled
-        st.overrides.t3_model = disk.t3_model.clone()
-        st.live.http.t3.saved_model = disk.t3_model.clone()
+    match host_read_config(st.home, "overrides.tsv") {
+        ConfigRead.Text { text } => if !st.overrides.read_failed {
+            let disk = OverrideStore.decode_tsv(text)
+            st.overrides.t3_enabled = disk.t3_enabled
+            st.overrides.t3_model = disk.t3_model.clone()
+            st.live.http.t3.saved_model = disk.t3_model.clone()
+        }
+        // Nobody knows what they say now, so nothing that is stored may be revoked or replaced.
+        ConfigRead.Failed => st.overrides.read_failed = true
+        ConfigRead.Missing => ()
     }
     app_t3_load(mut st, host, now_ns)
     app_ai_sync_command(mut st)
@@ -99,17 +104,15 @@ priv fn app_t3_watch_ownership(mut st: LauncherState, host: HostHandle, now_ns: 
     app_t3_disown(mut st)
     st.live.t3.replaced = true
     st.live.t3.refusal = T3_MSG_REPLACED
-    let effs: Vec<T3Effect> = []
-    t3_drop_contact(mut st.live.http.t3, 0, T3_MSG_REPLACED, mut effs)
-    st.live.http.t3.grant = T3Grant {}
-    st.live.http.t3.rows = []
-    t3_set_conn(mut st.live.http.t3, T3Conn.Disconnected)
+    if st.live.http.t3.auth is .Some { T3OAuth.cancel(host) }
+    let effs = t3_net_lose_state(mut st.live.http.t3, T3_MSG_REPLACED)
     app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
     app_t3_tell(mut st, host, T3_MSG_REPLACED, true, now_ns)
 }
 
 /// Disconnect without owning the state. With another launcher in charge nothing changes. With an unusable
-/// folder T3 Code is switched off here, and the user hears what that leaves behind.
+/// folder T3 Code is switched off here, and the user hears what that leaves behind. In a folder that was
+/// replaced the settings may be another launcher's, so only this one switches off.
 priv fn app_t3_switch_off_unowned(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     if app_t3_locked_out(st) {
         app_t3_tell(mut st, host, T3_MSG_LOCKED, true, now_ns)
@@ -117,8 +120,8 @@ priv fn app_t3_switch_off_unowned(mut st: LauncherState, host: HostHandle, now_n
     }
     app_t3_keep_unsent(mut st)
     st.overrides.t3_enabled = false
-    st.overrides.t3_owner = true
-    let saved = try_save_override_store(st.home, st.overrides)
+    st.overrides.t3_owner = !st.live.t3.replaced
+    let saved = !st.live.t3.replaced && try_save_override_store(st.home, st.overrides)
     st.overrides.t3_owner = false
     st.live.t3.leftovers = true
     app_ai_sync_command(mut st)
