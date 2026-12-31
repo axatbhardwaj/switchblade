@@ -17,7 +17,7 @@ priv fn t3s_cell(home: str, card: T3Card, aside: bool, act: T3Act, world: T3Worl
     st.home = home.clone()
     st.live.t3.home = st.home.clone()
     for name in T3H_FILES { assert t3_write_file(home, name, if name == T3_GRANT_FILE { t3_grant_encode(st.live.http.t3.grant) } else { "" }) }
-    save_override_store(home, st.overrides)
+    assert save_t3_lines(home, st.overrides)
     let _ = t3h_begin(mut st, mut vs, host, mut x, card, aside, act, world, now, mut bad) ?? return []
     ran = ran + 1
     // With a full disk it quits before anything could be saved after all.
@@ -56,8 +56,8 @@ priv fn t3s_cell(home: str, card: T3Card, aside: bool, act: T3Act, world: T3Worl
     // New Thread on an uncertain chat forgets its thread on purpose.
     let forgotten = card is T3Card.Uncertain && act is T3Act.New
     if asked > 0 && !forgotten && x.started && !x.over && !x.stopped && !x.gone && !handed && !told && !listed && ready { bad.push("a run was left going and nothing knows it") }
-    // A launch the server never heard of is looked for until five minutes have passed.
-    if ready && rows.any(|r: T3Row| -> bool { !(r.kind is T3RowKind.Uncertain) && !(r.kind is T3RowKind.PendingLaunch && x.mine == 0) }) { bad.push("a thread is never filed away") }
+    // A launch whose thread never was, or is gone, is looked for until five minutes have passed.
+    if ready && rows.any(|r: T3Row| -> bool { !(r.kind is T3RowKind.Uncertain) && !(r.kind is T3RowKind.PendingLaunch && (x.mine == 0 || x.gone)) }) { bad.push("a thread is never filed away") }
     // What the file says is what the next one starts from.
     match t3_read_file(home, T3_LEDGER_FILE) {
         ConfigRead.Text { text } => if t3_ledger_decode(text) is .Some(disk) && disk.len() != rows.len() { bad.push("the thread list on disk is another one") }
