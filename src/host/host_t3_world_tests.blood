@@ -19,6 +19,15 @@ priv fn t3w_open(home: str, on: bool) -> LauncherState needs { AppServices, std.
 
 priv fn t3w_tick(mut st: LauncherState, after_ms: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } { app_t3_tick(mut st, HostHandle { raw: 0 }, std.sys.Clock.now() + after_ms * 1_000_000) }
 
+/// One frame as the launcher does it: tick, then draw when the panel is open.
+priv fn t3w_frame(mut st: LauncherState, mut vs: LauncherViewState, after_ms: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now() + after_ms * 1_000_000
+    app_t3_tick(mut st, HostHandle { raw: 0 }, now)
+    if !st.visible { return () }
+    render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: true, platform: st.platform }, 1764590400, now)
+    app_t3_note_drawn(mut st, vs, now)
+}
+
 priv fn t3w_on_disk(home: str) -> OverrideStore needs { std.sys.Fs } { load_override_store(home) }
 
 /// Save settings that say T3 Code is on, the way Connect does.
@@ -219,8 +228,8 @@ test "a revoke that is neither stored nor confirmed is said once" {
             app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, std.sys.Clock.now()))
             t3t_raw_reply(mut st, mut vs, host, "token=token-late", 503, "")
             assert st.overlay.toast.contains("Sharing & access")
-            t3w_tick(mut st, 0)
-            t3w_tick(mut st, 5_100)
+            t3w_frame(mut st, mut vs, 0)
+            t3w_frame(mut st, mut vs, 5_100)
             app_clear_toast(mut st)
             t3w_tick(mut st, 61_000)
             t3t_raw_reply(mut st, mut vs, host, "token=token-late", 503, "")
