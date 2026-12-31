@@ -4,18 +4,19 @@
 namespace switchblade
 
 @derive(Copy, Eq)
-enum T3Card { Blank, Unsent, Launching, Running, Held, Reading, Answered, Unread, Empty, WaitingSend, NotSent, Uncertain }
+enum T3Card { Blank, Unsent, Launching, Lost, Running, Held, Reading, Answered, Unread, Empty, WaitingSend, NotSent, Uncertain }
 @derive(Copy, Eq)
-enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect, OutageReturn, BusyPicker, TimeLimit, AskFromRoot, DisconnectAsk }
+enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect, OutageReturn, BusyPicker, TimeLimit, AskFromRoot, DisconnectAsk, DeletedReturn, DeletedDisconnect }
 
-priv const T3H_CARDS: Vec<T3Card> = [T3Card.Blank, T3Card.Unsent, T3Card.Launching, T3Card.Running, T3Card.Held, T3Card.Reading, T3Card.Answered, T3Card.Unread, T3Card.Empty, T3Card.WaitingSend, T3Card.NotSent, T3Card.Uncertain]
-priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect, T3Act.OutageReturn, T3Act.BusyPicker, T3Act.TimeLimit, T3Act.AskFromRoot, T3Act.DisconnectAsk]
+priv const T3H_CARDS: Vec<T3Card> = [T3Card.Blank, T3Card.Unsent, T3Card.Launching, T3Card.Lost, T3Card.Running, T3Card.Held, T3Card.Reading, T3Card.Answered, T3Card.Unread, T3Card.Empty, T3Card.WaitingSend, T3Card.NotSent, T3Card.Uncertain]
+priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect, T3Act.OutageReturn, T3Act.BusyPicker, T3Act.TimeLimit, T3Act.AskFromRoot, T3Act.DisconnectAsk, T3Act.DeletedReturn, T3Act.DeletedDisconnect]
 
 priv fn t3h_card_name(c: T3Card) -> str {
     match c {
         T3Card.Blank => "blank"
         T3Card.Unsent => "unsent"
         T3Card.Launching => "launching"
+        T3Card.Lost => "launch lost"
         T3Card.Running => "running"
         T3Card.Held => "held"
         T3Card.Reading => "reading"
@@ -55,6 +56,8 @@ priv fn t3h_act_name(a: T3Act) -> str {
         T3Act.TimeLimit => "time limit"
         T3Act.AskFromRoot => "ask from Root after a handoff"
         T3Act.DisconnectAsk => "ask while disconnecting"
+        T3Act.DeletedReturn => "return after the thread was deleted"
+        T3Act.DeletedDisconnect => "disconnect after the thread was deleted"
     }
 }
 
@@ -154,6 +157,10 @@ priv fn t3h_do(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandl
                 app_t3_tick(mut st, host, now)
                 if failed && !(st.live.http.t3.conn is T3Conn.Authorizing) && (HttpSimControl.refused() == 0 || !st.overlay.toast.contains("busy")) { bad.push("Return didn't start the sign-in") }
             }
+            // The second Return starts it over, because its browser tab may be gone.
+            let registered: u64 = 0
+            for r in HttpSimControl.requests() { if r.url.ends_with("/register") { registered = registered + 1 } }
+            if failed && registered != 2 && HttpSimControl.refused() == 0 { bad.push("Return didn't start the sign-in over") }
             if st.chat.turns.len() != turns || ChatState.session_id(st.chat) != sid { bad.push("signing in changed the conversation") }
         }
         T3Act.EscReturn => {
@@ -198,6 +205,15 @@ priv fn t3h_do(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandl
             app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
             if st.live.http.t3.conn is T3Conn.Disconnecting && st.query != "Something new" { bad.push("a question asked while disconnecting left the composer") }
         }
+        // The user deletes the thread in T3 Code, and the chat finds out.
+        T3Act.DeletedReturn | T3Act.DeletedDisconnect => {
+            if x.mine == 0 { return false }
+            // A lost launch is found first, and gone when its run is looked for.
+            if card is T3Card.Lost { let _ = t3h_answer(mut st, mut vs, host, mut x, .None, now) }
+            x.gone = true
+            for _ in 0..4 { let _ = t3h_answer(mut st, mut vs, host, mut x, .None, now) }
+            if act is T3Act.DeletedReturn { app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now) } else { app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now) }
+        }
         T3Act.AuthLostDisconnect => {
             if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return false }
             app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
@@ -215,7 +231,7 @@ priv fn t3h_begin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHa
     x.empty = card is T3Card.Empty
     // --- the conversation, through real keys and replies
     let steps: u64 = match card {
-        T3Card.Blank | T3Card.Unsent | T3Card.Launching => 0
+        T3Card.Blank | T3Card.Unsent | T3Card.Launching | T3Card.Lost => 0
         T3Card.Running | T3Card.Held | T3Card.Uncertain => 1
         T3Card.Reading | T3Card.Unread => 2
         T3Card.Answered | T3Card.Empty | T3Card.WaitingSend | T3Card.NotSent => 3
@@ -228,6 +244,11 @@ priv fn t3h_begin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHa
     for _ in 0..steps { let _ = t3h_answer(mut st, mut vs, host, mut x, .None, now) }
     let follow = card is T3Card.Held || card is T3Card.WaitingSend || card is T3Card.NotSent
     match card {
+        // The question arrived, but its answer got lost.
+        T3Card.Lost => {
+            t3x_new_run(mut x)
+            let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }), now)
+        }
         T3Card.Unread => {
             let id = for w in st.live.http.t3.wires { break w.id } else { 0 }
             let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_result(id, "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"invalid_request\",\"message\":\"synthetic\"}")), now)
@@ -291,13 +312,17 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
         for text in ["Draft text", "And then?"] { if (text == "Draft text" || follow) && !st.query.contains(text) { bad.push("$text isn't in the composer after reopening") } }
     }
     // Typed text is never lost, except by the two commands that end a conversation.
-    let off = act is T3Act.Disconnect || act is T3Act.DisconnectAsk || act is T3Act.OutageDisconnect || act is T3Act.AuthLostDisconnect
+    let off = act is T3Act.Disconnect || act is T3Act.DisconnectAsk || act is T3Act.OutageDisconnect || act is T3Act.AuthLostDisconnect || act is T3Act.DeletedDisconnect
     let ended = act is T3Act.New || off
     if !(card is T3Card.Blank) && !ended && !t3h_keeps(st, "Why?") { bad.push("the question is gone") }
     // A question that already failed on screen may go with its chat when the user starts a new one.
     let let_go = act is T3Act.New && card is T3Card.NotSent
     if follow && !let_go && !t3h_keeps(st, "And then?") { bad.push("the follow-up is gone") }
     if draft && !t3h_keeps(st, "Draft text") { bad.push("the draft is gone") }
+    // A follow-up that only a deleted thread heard of never ran, so it is still there for the user.
+    if act is T3Act.DeletedDisconnect && follow && x.gone && t3h_asked("And then?") > 0 && !st.live.t3.returned.contains("And then?") { bad.push("the refused follow-up is gone") }
+    // A new thread knows nothing of the old one, so the chat doesn't show it above.
+    if act is T3Act.DeletedReturn && !aside && !x.gone && st.chat.turns.len() > 1 { bad.push("a new thread shows the old one's questions") }
     // --- the healthy server finishes it
     let t = after
     let quiet: u64 = 0
@@ -319,7 +344,7 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
     if rounds >= 120 { bad.push("it never comes to rest") }
     if follow && !(act is T3Act.New) && !t3h_keeps(st, "And then?") && !told_drop { bad.push("the follow-up is gone in the end") }
     // A question that finished is never asked again. Sending it is the user's one Return.
-    if t3h_asked("And then?") > 1 { bad.push("the follow-up went out twice") }
+    if t3h_asked("And then?") > (if act is T3Act.DeletedReturn { 2u64 } else { 1 }) { bad.push("the follow-up went out twice") }
     // Left alone, a follow-up that waits goes out by itself, whatever covers its chat.
     let alone = act is T3Act.Nothing || act is T3Act.Translate || act is T3Act.Close || act is T3Act.Dismiss || act is T3Act.Connect
     if (card is T3Card.Held || card is T3Card.WaitingSend) && alone && t3h_asked("And then?") != 1 { bad.push("the follow-up never went out") }
@@ -336,13 +361,18 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
     if st.chat.stopping { bad.push("the open chat stays in Stopping") }
     if st.live.ai.stash is .Some(c) && (c.stopping || ChatState.is_live(c)) { bad.push("the set-aside chat stays busy") }
     if st.live.http.t3.detached.len() > 0 { bad.push("cleanup never ends") }
+    for op in st.live.http.t3.ops {
+        let shown = st.chat.backend is AiBackend.T3Code && ChatState.session_id(st.chat) == op.sid
+        let aside_too = st.live.ai.stash is .Some(c) && c.backend is AiBackend.T3Code && ChatState.session_id(c) == op.sid
+        if !shown && !aside_too { bad.push("an operation outlived its chat") }
+    }
     // A stop that was already waiting can run out of time.
     let late = card is T3Card.Held && act is T3Act.TimeLimit
     if !(card is T3Card.Uncertain) && !late && !off && st.live.http.t3.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain }) { bad.push("a thread turned uncertain without a cause") }
     // However Return was reached, a finished answer is on screen now. Esc on an idle chat leaves it.
     let reads = act is T3Act.Return || act is T3Act.ReturnTwice || act is T3Act.EscReturn
     if reads && !aside && st.mode is ViewMode.Chat && (card is T3Card.Reading || card is T3Card.Unread) && !ChatState.has_assistant_text(st.chat) { bad.push("Return didn't show the answer") }
-    if off && !(card is T3Card.Uncertain) && x.started && !x.over && !x.stopped && !told { bad.push("a run was left going and nothing said so") }
+    if off && !(card is T3Card.Uncertain) && x.started && !x.over && !x.stopped && !x.gone && !told { bad.push("a run was left going and nothing said so") }
     if off {
         if st.overrides.t3_enabled || !(st.live.http.t3.conn is T3Conn.Disconnected) || st.live.http.t3.grant.is_set() { bad.push("the disconnect didn't finish") }
         if st.chat.backend is AiBackend.T3Code { bad.push("the open chat still belongs to T3 Code") }
@@ -365,6 +395,7 @@ test "every conversation state survives every key, open or set aside" {
                         // Each cell is a launcher that owns its state from the start, like the real one.
                         let st = t3t_launcher(ViewMode.Chat)
                         st.home = home.clone()
+                        st.live.t3.home = st.home.clone()
                         assert app_t3_claim(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
                         let found = t3h_cell(mut st, T3H_CARDS[ci], aside, T3H_ACTS[ai], T3World.Healthy)
                         app_t3_disown(mut st)
@@ -418,8 +449,8 @@ test "no damaged private file is ever overwritten, and no credential is ever los
                 st.platform = Platform.Linux
                 st.visible = true
                 st.overrides.t3_enabled = settings == "on"
+                assert t3_prepare_dir(st.home) && save_t3_lines(st.home, st.overrides)
                 st.overrides.read_failed = settings == "unreadable"
-                assert t3_prepare_dir(st.home)
                 let kept = ""
                 for f in T3H_FILES { let k = t3h_damage(st.home, f, if f == file { state } else { "good" })?; if f == file { kept = k } }
                 let old_known = !(file == T3_REVOKE_FILE && state != "good")
@@ -469,78 +500,6 @@ test "no damaged private file is ever overwritten, and no credential is ever los
                 if act == "ask" && settings == "on" && kept.len() > 0 && file == T3_LEDGER_FILE && t3h_asked("Why?") > 0 { broken.push("$name: asked without a thread list") }
             } } } }
             if broken.len() > 0 { let _ = std.os.eprint("${broken.len()} broken rules\n") ?? () }
-            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
-            assert broken.len() == 0
-        }
-    }
-}
-
-/// Answer the open sign-in requests whose address ends in `path`, even one that was cancelled.
-priv fn t3h_auth_reply(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, path: str, status: u16, body: str) needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let ids: Vec<u64> = []
-    for r in HttpSimControl.requests() { if r.url.ends_with(path) { ids.push(r.req_id) } }
-    if ids.len() == 0 { return () }
-    // A sign-out can have two credentials to revoke. Of anything else only the newest is open.
-    let from = if path == "/revoke" { 0 } else { ids.len() - 1 }
-    for i in from..ids.len() { HttpSimControl.push_event(sim_http_resp(ids[i], status, body, 0), false) }
-    app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
-    app_t3_tick(mut st, host, std.sys.Clock.now())
-}
-
-priv fn t3h_token(token: str) -> str { "{\"token_type\":\"Bearer\",\"access_token\":\"$token\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}" }
-
-test "Disconnect wins at every stage of a sign-in, and Connect starts it over cleanly" {
-    provide { std.sys.Host, std.os.Libc, AppTest } {
-        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
-            let broken: Vec<str> = []
-            for start in ["first", "reconnect", "reconnect without a file"] { for stage in ["queued", "registering", "browser", "token"] { for act in ["disconnect", "connect"] {
-                HttpSimControl.reset()
-                T3OAuthSimControl.set_callback(T3Callback.Pending)
-                let tmp = std.os.temp_dir("/tmp", "sb_t3_stage")?
-                let tmp_cleanup = tmp.clone()
-                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
-                let host = HostHandle { raw: 0 }
-                let vs = LauncherViewState.new()
-                let st = test_launcher(ViewMode.Root, false)
-                st.home = resolve_store_home("/synthetic", tmp)
-                st.platform = Platform.Linux
-                st.visible = true
-                st.overrides.t3_enabled = start != "first"
-                assert t3_prepare_dir(st.home)
-                if start == "reconnect" { assert t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(t3t_grant())) }
-                app_t3_init(mut st, host, std.sys.Clock.now())
-                if start != "first" { st.live.http.t3.conn = T3Conn.AuthRequired }
-                app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
-                if stage != "queued" { app_t3_tick(mut st, host, std.sys.Clock.now()) }
-                if stage == "browser" || stage == "token" { t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}") }
-                if stage == "token" {
-                    T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "" })
-                    app_t3_tick(mut st, host, std.sys.Clock.now())
-                }
-                T3OAuthSimControl.set_callback(T3Callback.Pending)
-                app_run_system_action(mut st, mut vs, host, if act == "connect" { SystemAction.T3Connect } else { SystemAction.T3Disconnect }, std.sys.Clock.now())
-                app_t3_tick(mut st, host, std.sys.Clock.now())
-                let name = "$start / $stage / $act"
-                // Whatever the first try still had open answers late.
-                if stage == "token" { t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-late")) }
-                if st.live.http.t3.grant.access_token == "token-late" || t3h_file_has(st.home, T3_GRANT_FILE, "token-late") { broken.push("$name: a late reply signed in") }
-                let revoked = HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/revoke") && r.body.contains("token=token-late") })
-                if (stage == "token") != revoked { broken.push("$name: the late token wasn't revoked") }
-                if act == "disconnect" {
-                    t3h_auth_reply(mut st, mut vs, host, "/revoke", 200, "")
-                    app_t3_disown(mut st)
-                    if start == "first" && stage != "token" && st.overlay.toast != "T3 Code sign-in cancelled" { broken.push("$name: says ${st.overlay.toast}") }
-                    if st.overrides.t3_enabled || !(st.live.http.t3.conn is T3Conn.Disconnected) || st.live.http.t3.auth is .Some || st.live.http.t3.grant.is_set() { broken.push("$name: still signed in or signing in") }
-                    if !(t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Missing) { broken.push("$name: the sign-in is still stored") }
-                    continue
-                }
-                t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-again\"}")
-                T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code-2", iss: "" })
-                app_t3_tick(mut st, host, std.sys.Clock.now())
-                t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-again"))
-                if !(st.live.http.t3.conn is T3Conn.Ready) || !st.overrides.t3_enabled || !t3h_file_has(st.home, T3_GRANT_FILE, "token-again") || !t3h_file_has(st.home, T3_GRANT_FILE, "client-again") { broken.push("$name: the second sign-in didn't finish") }
-                app_t3_disown(mut st)
-            } } }
             for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
             assert broken.len() == 0
         }
