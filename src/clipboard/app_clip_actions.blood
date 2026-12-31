@@ -75,7 +75,7 @@ priv fn app_clip_ask_ai(mut st: LauncherState, mut vs: LauncherViewState, host: 
         app_set_toast(mut st, "No text to ask about", now_ns)
         return ()
     }
-    app_ai_cancel_paste(mut st, host)
+    if !app_t3_on(st) { app_ai_cancel_paste(mut st, host) }
     if st.chat.turns.len() > 0 || ChatState.is_live(st.chat) || app_ai_result_open(st) || ChatState.is_adopted(st.chat) {
         app_chat_new_thread(mut st, host, now_ns)
     }
