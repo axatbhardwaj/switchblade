@@ -137,10 +137,10 @@ priv fn t3m_lowest_ref(e: T3ModelEntry) -> str {
     if best is .Some(b) { "${t3m_base_ref(e)}#${e.values[b]}" } else { t3m_base_ref(e) }
 }
 
-/// The model used when none is saved: Haiku at its lowest effort, else the first runnable model at its lowest.
+/// The model used when none is saved: the main account's Haiku at its lowest effort, else the first runnable
+/// model at its lowest. A Haiku on another account doesn't come first.
 pub fn T3Catalog.default_ref(cat: T3Catalog) -> str {
     for e in cat.entries { if e.instance_id == T3_FAST_INSTANCE && e.model_id == T3_FAST_MODEL { return t3m_lowest_ref(e) } }
-    for e in cat.entries { if e.model_id == T3_FAST_MODEL { return t3m_lowest_ref(e) } }
     if cat.entries.len() > 0 { t3m_lowest_ref(cat.entries[0]) } else { "" }
 }
 
