@@ -170,6 +170,30 @@ priv fn t3_retry_revokes(mut s: T3NetState, mut out: Vec<T3Effect>) {
     }
 }
 
+/// The private state isn't ours any more: let go of everything without touching a run. A sign-in ends like one
+/// that was given up, and a disconnect under way still revokes.
+priv fn t3_net_lose_state(mut s: T3NetState, msg: str) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    t3_abandon_sign_in(mut s, mut out)
+    if s.conn is T3Conn.Disconnecting && s.grant.is_set() {
+        for i in 0..s.wires.len() {
+            if s.wires[i].kind is T3WireKind.Revoke {
+                s.wires[i].kind = T3WireKind.RevokeQueued
+                s.wires[i].sid = s.grant.client_id.clone()
+            }
+        }
+        t3_queue_revoke(mut s, s.grant.clone(), mut out)
+        t3_retry_revokes(mut s, mut out)
+    }
+    t3_drop_contact(mut s, 0, msg, mut out)
+    s.grant = T3Grant {}
+    s.catalog = T3Catalog {}
+    s.rows = []
+    s.sweep_due_ns = 0
+    t3_set_conn(mut s, T3Conn.Disconnected)
+    out
+}
+
 /// Stop and settle everything Switchblade owns, then revoke the credential.
 priv fn t3_net_disconnect(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
