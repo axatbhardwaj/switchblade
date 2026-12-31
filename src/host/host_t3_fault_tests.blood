@@ -21,6 +21,7 @@ priv const T3H_WRITE_REFUSED: u64 = 999_999_999
 
 priv layer StoreFull: Store needs { HttpSimControl } {
     fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_config(home: str, name: str) -> ConfigRead { let _ = home; let _ = name; ConfigRead.Missing }
     fn read_private(path: str) -> str { let _ = path; "" }
     fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
     fn write_private(path: str, text: str) -> bool {
@@ -53,6 +54,7 @@ test "every conversation state survives every key while requests, writes or the 
                 for ci in 0..T3H_CARDS.len() { for aside in [false, true] { for ai in 0..T3H_ACTS.len() {
                     let st = t3t_launcher(ViewMode.Chat)
                     st.home = home.clone()
+                    st.live.t3.home = st.home.clone()
                     assert app_t3_claim(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
                     let found = t3h_cell(mut st, T3H_CARDS[ci], aside, T3H_ACTS[ai], world)
                     app_t3_disown(mut st)
@@ -96,6 +98,7 @@ test "a sign-in that can't listen for its reply changes nothing and can be tried
                 st.platform = Platform.Linux
                 st.visible = true
                 st.overrides.t3_enabled = lost
+                assert save_t3_lines(st.home, st.overrides)
                 app_t3_init(mut st, host, std.sys.Clock.now())
                 let before = st.live.http.t3.conn
                 app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
@@ -122,8 +125,8 @@ priv const T3H_OUTSIDE: Vec<(str, str)> = [
     ("host_write_private_path", "every conversation state survives every key while requests, writes or the clock fail"),
     ("host_unlink_file", "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing"),
     ("Store.read_private_checked", "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing"),
-    ("try_save_override_store", "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing"),
-    ("host_read_config", "settings saved by a launcher that doesn't own T3 Code leave its lines alone, and taking over reads them"),
+    ("save_t3_lines", "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing"),
+    ("load_override_store", "taking over with unreadable settings touches no sign-in"),
     ("now_epoch_s", "every conversation state survives every key while requests, writes or the clock fail"),
     ("plugin.host.Entropy.bytes", "no question leaves without a random request id"),
     ("T3OAuth.start", "a sign-in that can't listen for its reply changes nothing and can be tried again"),
@@ -133,11 +136,11 @@ priv const T3H_OUTSIDE: Vec<(str, str)> = [
     ("host_write_clipboard_as", "Open in T3 Code releases the thread only when a browser or the clipboard took it"),
     ("host_notify_timer", "-"),
     ("app_hide", "-"),
-    ("oca_ensure_dir_0700", "Disconnect tells the truth when the private folder or its lock can't be used"),
-    ("std.sys.Fs.open_mode_os", "Disconnect tells the truth when the private folder or its lock can't be used"),
+    ("oca_ensure_dir_0700", "Disconnect tells the truth when the private folder can't be used"),
+    ("std.sys.set_file_mode", "a start checks the private folder like Connect does"),
     ("std.sys.Fs.lock", "a second launcher leaves the first one's runs and files alone, and takes over once it is gone"),
-    ("std.sys.Fs.lstat", "a folder or lock replaced while running ends ownership before the next write"),
-    ("std.sys.Fs.stat_fd", "a folder or lock replaced while running ends ownership before the next write"),
+    ("std.sys.Fs.lstat", "whatever takes the folder's place is never touched, and no access is left behind unseen"),
+    ("std.sys.Fs.stat_fd", "whatever takes the folder's place is never touched, and no access is left behind unseen"),
     ("std.sys.Fs.open", "no damaged private file is ever overwritten, and no credential is ever lost"),
     ("std.sys.Fs.read_at", "no damaged private file is ever overwritten, and no credential is ever lost"),
     ("std.sys.Fs.close_quiet", "-"),
