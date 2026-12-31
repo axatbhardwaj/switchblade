@@ -117,7 +117,7 @@ test "a long answer is read backward past a false hasMore and stitched from cut-
     assert b1.contains("\"maxCharsPerItem\":20000") && b1.contains("\"limit\":50") && b1.contains("\"view\":\"messages\"")
     let (p2, b2) = t3t_call(t3t_answer(mut s, p1, "{\"hasMore\":false,\"earlierPosition\":6,\"items\":[{\"itemId\":\"item-3\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":8,\"text\":\"Third\"}]}", 41), "t3_thread_read")
     assert b2.contains("\"beforePosition\":6")
-    let (c1, cut1) = t3t_call(t3t_answer(mut s, p2, "{\"hasMore\":true,\"earlierPosition\":1,\"items\":[{\"itemId\":\"item-0\",\"type\":\"user_message\",\"runId\":\"run-0\",\"position\":1,\"text\":\"old\"},{\"itemId\":\"item-p\",\"type\":\"user_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"Why?\"},{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":3,\"text\":\"First\"},{\"itemId\":\"item-2\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":5,\"text\":\"Sec\",\"textTruncated\":true,\"nextTextOffset\":3},{\"itemId\":\"item-3\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":8,\"text\":\"Third\"}]}", 42), "t3_thread_read")
+    let (c1, cut1) = t3t_call(t3t_answer(mut s, p2, "{\"hasMore\":true,\"earlierPosition\":null,\"items\":[{\"itemId\":\"item-0\",\"type\":\"user_message\",\"runId\":\"run-0\",\"position\":1,\"text\":\"old\"},{\"itemId\":\"item-p\",\"type\":\"user_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"Why?\"},{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":3,\"text\":\"First\"},{\"itemId\":\"item-2\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":5,\"text\":\"Sec\",\"textTruncated\":true,\"nextTextOffset\":3},{\"itemId\":\"item-3\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":8,\"text\":\"Third\"}]}", 42), "t3_thread_read")
     assert cut1.contains("\"itemId\":\"item-2\"") && cut1.contains("\"textOffset\":3") && cut1.contains("\"maxCharsPerItem\":20000")
     let (c2, cut2) = t3t_call(t3t_answer(mut s, c1, "{\"items\":[{\"itemId\":\"item-2\",\"text\":\"on\",\"textTruncated\":true,\"nextTextOffset\":5}]}", 43), "t3_thread_read")
     assert cut2.contains("\"textOffset\":5")
@@ -239,7 +239,7 @@ test "another run's pending request never pauses this one" {
     let s = t3t_ready()
     let wait = t3t_running(mut s)
     let (scan, _) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 5_000), "t3_thread_read")
-    let _ = t3t_call(t3t_answer(mut s, scan, "{\"thread\":{\"pendingRequestCount\":1},\"earlierPosition\":3,\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-0\",\"position\":4,\"status\":\"waiting\"},{\"type\":\"user_message\",\"runId\":\"run-1\",\"position\":9}]}", 5_001), "t3_thread_wait")
+    let _ = t3t_call(t3t_answer(mut s, scan, "{\"thread\":{\"pendingRequestCount\":1},\"earlierPosition\":null,\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-0\",\"position\":4,\"status\":\"waiting\"},{\"type\":\"user_message\",\"runId\":\"run-1\",\"position\":9}]}", 5_001), "t3_thread_wait")
     assert s.ops[0].phase == T3Phase.Running && s.ops[0].pill == ""
     assert t3t_call(t3_net_tick(mut s, t3t_at(120_000)), "t3_thread_interrupt").1.contains("\"runId\":\"run-1\"")
 }
