@@ -262,7 +262,8 @@ priv fn t3_read_nofollow(path: str) -> ConfigRead needs { std.sys.Fs } fails { s
     let at: u64 = 0
     while at < meta.len {
         let n = std.sys.Fs.read_at(fd, at, meta.len - at, mut buf)?
-        if n == 0 { break () }
+        // A file cut short while it was read isn't the file that was written.
+        if n == 0 { return ConfigRead.Failed }
         at = at + n
     }
     let text = std.bytes.to_str(buf.view_of()) ?? return ConfigRead.Failed
@@ -290,7 +291,8 @@ priv fn t3_prepare_dir(home: str) -> bool needs { std.sys.Fs } {
 /// when the file really holds `text`, or is really gone.
 priv fn t3_write_file(home: str, name: str, text: str) -> bool needs { Store } {
     let path = t3_file_path(home, name)
-    if path.len() == 0 { return false }
+    // Never write more than can be read back.
+    if path.len() == 0 || text.len() > T3_FILE_MAX { return false }
     if text.len() == 0 {
         host_unlink_file(path)
         return Store.read_private_checked(path) is ConfigRead.Missing
