@@ -58,7 +58,24 @@ pub struct T3Scan {
     pub items: Vec<T3Item> = []
 }
 
-/// One conversation's current operation on its thread.
+/// What became of a conversation's newest question. Written before each step that could change the truth, so
+/// whatever goes missing afterwards leaves the careful answer.
+@derive(Copy, Eq)
+pub enum T3Fate {
+    /// It certainly didn't run: it never left, or the server refused it.
+    NotRun,
+    /// It left, and nothing proves yet how it ended.
+    Maybe,
+    /// Its run finished and nobody has read the answer. Only the reading is repeated.
+    Unread,
+    /// The answer was shown, empty or cut short included. Never asked again.
+    Answered,
+    /// Its run was stopped or failed.
+    Ended,
+}
+
+/// One conversation's operation on its thread. It lives exactly as long as the conversation, also when the
+/// thread is gone or never was: then `thread_id` is empty.
 pub struct T3Op {
     pub sid: str
     /// Bumped whenever work is abandoned; a reply for an older generation is dropped.
@@ -97,8 +114,10 @@ pub struct T3Op {
     pub tries: u64 = 0
     pub note: str = ""
     pub scan: T3Scan = T3Scan {}
-    pub end: T3End = T3End.NotSent
-    /// The operation is over; drop it from its table.
+    /// What became of the question, and whether the user was already asked before repeating it.
+    pub fate: T3Fate = T3Fate.NotRun
+    pub warned: bool = false
+    /// The operation is over; drop it from its table. Never set while its chat is there.
     pub done: bool = false
 }
 
