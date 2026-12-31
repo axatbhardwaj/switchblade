@@ -18,8 +18,8 @@ priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, mut out: Vec
     let items = match (if reply is T3Reply.Data { value } { json_get(value, "recentRuns") } else { Option<std.json.Value>.None }) {
         .Some(std.json.Value.List { items }) => items
         _ => {
-            // No list, so nothing is known yet. The row stays for a later sweep.
-            t3_orphan_row(mut s.rows, op.sid)
+            // No list, so nothing is known yet. The row stays for a later sweep, unless the thread is gone.
+            if t3_thread_gone(reply) { t3_drop_row(mut s, op.sid, "", mut out) } else { t3_orphan_row(mut s.rows, op.sid) }
             op.done = true
             return ()
         }
@@ -33,6 +33,9 @@ priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, mut out: Vec
         op.done = true
     }
 }
+
+/// The user deleted the thread in T3 Code, and its runs with it.
+priv fn t3_thread_gone(reply: T3Reply) -> bool { reply is T3Reply.Failure { code, .. } && code == "thread_not_found" }
 
 // --- Lost launches, stops ---
 
@@ -112,7 +115,11 @@ priv fn t3_on_interrupt(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detache
             else if mine && same_run && t3_is_terminal(status) { t3_stopped(mut s, mut op, t3_end_of(status), mut out) }
             else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         }
-        T3Reply.Failure { .. } => t3_mark_uncertain(mut s, mut op, detached, mut out)
+        T3Reply.Failure { .. } => if t3_thread_gone(reply) {
+            t3_stopped(mut s, mut op, T3End.Stopped, mut out)
+            t3_drop_row(mut s, op.sid, "", mut out)
+            if detached { op.done = true }
+        } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         _ => if !t3_back_off(mut op, now) {
             if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, detached) } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         }
