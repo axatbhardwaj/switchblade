@@ -56,8 +56,6 @@ pub struct T3Item {
 pub struct T3Scan {
     pub active: bool = false
     pub before: Option<u64> = .None
-    /// Where this run's own prompt sits, once seen. Another run's item before it ends the scan.
-    pub prompt: Option<u64> = .None
     pub items: Vec<T3Item> = []
 }
 
