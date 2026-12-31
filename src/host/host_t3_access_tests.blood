@@ -105,12 +105,93 @@ priv fn t3a_story(tmp: str, again: bool, only: str, n: u64, count: u64, answer: 
         t3h_auth_reply(mut next, mut vs, host, "/revoke", 200, "")
     }
     if again && stored && !leave && !t3l_revoked("synthetic-token") { broken.push("$name: the access that was replaced stays valid") }
+    if again && !stored && !leave && t3l_revoked("synthetic-token") { broken.push("$name: the next start revoked the sign-in that was kept") }
     if t3h_file_has(home, T3_REVOKE_FILE, "token") { broken.push("$name: a revoke never gets done") }
     if stored && !leave && t3l_revoked("token-new") && app_t3_on(next) { broken.push("$name: the new sign-in was revoked") }
     // A Disconnect that couldn't be saved said so.
     if app_t3_on(next) && !next.live.http.t3.grant.is_set() && !told.contains("after a restart") { broken.push("$name: T3 Code is on without a sign-in") }
     app_t3_shutdown(mut next, host)
     enough
+}
+
+/// T3 Code issues an access, but its answer never arrives before Switchblade quits.
+priv fn t3a_cut_story(tmp: str, again: bool, act: str, only: str, broken_disk: bool, mut bad: Vec<str>) needs { AppServices, HttpSimControl, T3OAuthSimControl, T3FailControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    HttpSimControl.reset()
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    T3FailControl.arm("", 0, 0)
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let home = resolve_store_home("/synthetic", tmp)
+    if again {
+        let _ = t3w_home(tmp)
+        assert t3_write_file(home, T3_LEDGER_FILE, "")
+        t3w_settings_on(home)
+    }
+    let st = t3w_open(home, false)
+    if again { st.live.http.t3.conn = T3Conn.AuthRequired }
+    app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+    t3w_tick(mut st, 0)
+    t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}")
+    T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "" })
+    if broken_disk { T3FailControl.arm(only, 0, 100) }
+    t3w_tick(mut st, 0)
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    let issued = HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/token") })
+    let name = "${if again { "again" } else { "first" }} / $act${if broken_disk { " / full disk" } else { "" }}"
+    if act == "disconnect" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now()) }
+    if act == "connect again" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now()) }
+    t3w_tick(mut st, 0)
+    if act == "answered" { t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-new")) }
+    if act == "refused" { t3h_auth_reply(mut st, mut vs, host, "/token", 400, "{\"error\":\"invalid_grant\"}") }
+    if act == "one of two answered" {
+        // The first sign-in is given up for a second one. Only the first gets its answer.
+        app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+        t3w_tick(mut st, 0)
+        t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-newer\"}")
+        T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code-2", iss: "" })
+        t3w_tick(mut st, 0)
+        T3OAuthSimControl.set_callback(T3Callback.Pending)
+        for r in HttpSimControl.requests() { if r.url.ends_with("/token") {
+            HttpSimControl.push_event(sim_http_resp(r.req_id, 400, "{}", 0), false)
+            break ()
+        } }
+        app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+        t3w_tick(mut st, 0)
+    }
+    let told = st.overlay.toast.contains("Sharing & access")
+    app_t3_shutdown(mut st, host)
+    T3FailControl.arm("", 0, 0)
+    let next = t3w_open(home, false)
+    t3w_tick(mut next, 0)
+    let told_next = next.overlay.toast.contains("Sharing & access")
+    app_t3_shutdown(mut next, host)
+    let open = issued && act != "answered" && act != "refused"
+    if open && !told && !told_next { bad.push("$name: an access may exist and nobody says so") }
+    if !open && told_next { bad.push("$name: warns about an access that doesn't exist") }
+    if !issued && !broken_disk { bad.push("$name: the code was never exchanged") }
+    // Once is enough.
+    let third = t3w_open(home, false)
+    t3w_tick(mut third, 0)
+    if third.overlay.toast.contains("Sharing & access") { bad.push("$name: says it again at every start") }
+    app_t3_shutdown(mut third, host)
+}
+
+test "an access whose answer never arrived is remembered across a quit" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive, T3FailStore } {
+            let broken: Vec<str> = []
+            provide { StoreFailing } {
+                for again in [false, true] { for act in ["nothing", "disconnect", "connect again", "answered", "refused", "one of two answered"] { for full in [false, true] {
+                    let tmp = std.os.temp_dir("/tmp", "sb_t3_cut")?
+                    let tmp_cleanup = tmp.clone()
+                    defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                    t3a_cut_story(tmp, again, act, T3_REVOKE_FILE, full, mut broken)
+                } } }
+            }
+            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
+            assert broken.len() == 0
+        }
+    }
 }
 
 test "every access T3 Code gives out is stored, revoked or told about, whatever fails while signing in" {
