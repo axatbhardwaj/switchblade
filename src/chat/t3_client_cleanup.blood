@@ -20,7 +20,7 @@ priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock
         .Some(std.json.Value.List { items }) => items
         _ => {
             // No list, so nothing is known yet. The row stays for a later sweep, unless the thread is gone.
-            if t3_thread_gone(reply) { t3_drop_row(mut s, op.sid, "", mut out) } else { t3_orphan_row(mut s.rows, op.sid) }
+            if t3_thread_gone(reply) { t3_forget_thread(mut s, mut op, mut out) } else { t3_orphan_row(mut s.rows, op.sid) }
             op.done = true
             return ()
         }
@@ -47,8 +47,21 @@ priv fn t3_on_deleted(mut s: T3NetState, mut op: T3Op, detached: bool, mut out: 
         op.phase = T3Phase.Uncertain
         if !detached { s.events.push(T3Event.Uncertain { sid: op.sid.clone() }) }
     }
-    t3_lose_thread(mut s, mut op, mut out)
+    t3_forget_thread(mut s, mut op, mut out)
     if detached { op.done = true }
+}
+
+/// The thread is deleted, so whoever else is on it has no link to offer either.
+priv fn t3_forget_thread(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
+    let id = op.thread_id.clone()
+    t3_lose_thread(mut s, mut op, mut out)
+    if id.len() == 0 { return () }
+    for i in 0..s.ops.len() { if s.ops[i].thread_id == id && s.ops[i].phase is T3Phase.Uncertain {
+        s.ops[i].thread_id = ""
+        s.ops[i].link = ""
+        s.ops[i].acked = false
+    } }
+    t3_drop_row(mut s, "", id, mut out)
 }
 
 // --- Lost launches, stops ---
