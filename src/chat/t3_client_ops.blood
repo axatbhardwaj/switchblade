@@ -45,6 +45,13 @@ priv fn t3_drop_row(mut s: T3NetState, sid: str, thread_id: str, mut out: Vec<T3
     if s.rows.len() != before { t3_touch_ledger(mut s, mut out) }
 }
 
+/// The user dismissed this row. A lost launch has no thread, so it goes by the request that made it.
+priv fn t3_forget_row(mut s: T3NetState, row: T3Row, mut out: Vec<T3Effect>) {
+    if row.thread_id.len() > 0 { return t3_drop_row(mut s, "", row.thread_id, mut out) }
+    s.rows.retain(|r: T3Row| -> bool { r.thread_id.len() > 0 || r.grant_id != row.grant_id || r.request_id != row.request_id })
+    t3_touch_ledger(mut s, mut out)
+}
+
 // --- Transitions ---
 
 priv fn t3_resolve_pill(mut s: T3NetState, mut op: T3Op) {
