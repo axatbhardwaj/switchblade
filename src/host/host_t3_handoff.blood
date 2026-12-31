@@ -28,7 +28,7 @@ priv fn app_t3_note_dropped(mut st: LauncherState, chat: ChatState, hidden: bool
     if !(chat.backend is AiBackend.T3Code) { return () }
     let waits = chat.held_prompt.len() > 0 || t3_net_waiting(st.live.http.t3, ChatState.session_id(chat))
     if !waits && !(hidden && app_t3_unsent_text(st, chat).len() > 0) { return () }
-    st.live.http.t3.events.push(T3Event.Notice { msg: "The question waiting for T3 Code was dropped" })
+    st.live.http.t3.events.push(T3Event.Notice { msg: "The question waiting for T3 Code was dropped", act: false })
 }
 
 /// T3 Code is being switched off: keep what the user typed and never sent, for the next T3 Code chat.
