@@ -2,6 +2,7 @@
 /// and maps a picked `instance/model#value` back to a typed `modelSelection`. Never hardcodes a list.
 namespace switchblade
 
+priv const T3_MODEL_REF_MAX: u64 = 1_000
 /// Preferred when nothing is saved: the fastest cold start measured on the live server.
 priv const T3_FAST_INSTANCE: str = "claudeAgent"
 priv const T3_FAST_MODEL: str = "claude-haiku-5-5"
@@ -89,7 +90,8 @@ priv fn t3_decode_catalog(v: std.json.Value) -> Option<T3Catalog> {
     for pi in 0..providers.len() {
         let p = providers[pi]
         let instance_id = json_str(p, "providerInstanceId")
-        if instance_id.len() == 0 || !json_bool(p, "canRunChildTask", false) { continue }
+        // The saved form is `account/model#option`, so an account name can't hold its separators.
+        if instance_id.len() == 0 || instance_id.contains("/") || instance_id.contains("#") || !json_bool(p, "canRunChildTask", false) { continue }
         cat.omitted = cat.omitted + json_u64(p, "omittedModels", 0)
         if json_get(p, "models") is .Some(std.json.Value.List { items }) {
             for mi in 0..items.len() { if t3m_decode_model(instance_id, items[mi]) is .Some(e) { cat.entries.push(e) } }
@@ -151,6 +153,16 @@ pub fn T3Catalog.needs_search(cat: T3Catalog, saved: str) -> bool {
 pub fn T3Catalog.resolve(cat: T3Catalog, saved: str) -> (str, bool) {
     if saved.len() > 0 && t3m_find(cat, saved) is .Some { return (saved.clone(), false) }
     (cat.default_ref(), saved.len() > 0)
+}
+
+/// `account/model`, with an optional `#option`: what the settings file can store and read back exactly. The
+/// picker refuses anything else, so no choice is ever dropped on the way to disk.
+priv fn t3_model_ref_ok(raw: str) -> bool {
+    if raw.len() < 3 || raw.len() > T3_MODEL_REF_MAX || std.text.trim(raw) != raw { return false }
+    for i in 0..raw.len() { if raw.byte(i) < ' ' || raw.byte(i) == 0x7f { return false } }
+    let slash = find_byte_at(raw, '/', 0) ?? return false
+    let hash = find_byte_at(raw, '#', 0) ?? raw.len()
+    slash > 0 && hash > slash + 1 && hash + 1 != raw.len()
 }
 
 /// The search term for a saved ref: its model id, without the account or option.
