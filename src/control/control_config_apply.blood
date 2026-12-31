@@ -311,7 +311,8 @@ priv fn ctl_config_mutate_one_live(mut st: LauncherState, host: HostHandle, idx:
 }
 
 priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_ns: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
-    let prev_ov_tsv = OverrideStore.encode_tsv(st.overrides)
+    let prev_ov = st.overrides.clone()
+    let prev_ov_tsv = OverrideStore.encode_tsv(prev_ov)
     let next_ov = st.overrides.clone()
     let changed_ix = config_reset_all_overrides(mut next_ov, st.platform)
     let next_ov_tsv = OverrideStore.encode_tsv(next_ov)
@@ -365,7 +366,7 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
     if wrote_glass {
         if !save_glass_config(st.home, st.panel.glass_slots, next_g) {
             if wrote_ov {
-                let _ = host_write_config_text(st.home, "overrides.tsv", prev_ov_tsv)
+                save_override_store(st.home, prev_ov)
             }
             if summon_changed {
                 app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
@@ -382,7 +383,7 @@ priv fn ctl_config_reset_all_live(mut st: LauncherState, host: HostHandle, now_n
                 }
             }
             if wrote_ov {
-                let _ = host_write_config_text(st.home, "overrides.tsv", prev_ov_tsv)
+                save_override_store(st.home, prev_ov)
             }
             if summon_changed {
                 app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
