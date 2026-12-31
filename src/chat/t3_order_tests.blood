@@ -246,7 +246,7 @@ test "a cut-off message whose rest is always empty ends with an error" {
         open = t3t_sends(t3t_answer(mut s, open[0].0, "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"$text\",\"textTruncated\":true,\"nextTextOffset\":${steps * 5}}]}", 40 + steps))
     }
     let _ = t3t_apply(mut s, mut chat, 80)
-    assert steps == 2 && chat.phase == ChatPhase.Failed && t3_net_end(s, T3T_SID) == .Some(T3End.Unread)
+    assert steps == 2 && chat.phase == ChatPhase.Failed && t3_net_fate(s, T3T_SID) == .Some(T3Fate.Unread)
 }
 
 test "a full or missing run list never proves a thread is only ours" {
@@ -385,7 +385,7 @@ test "an answer that arrives right at a time limit doesn't get past it" {
     }
 }
 
-test "a thread deleted before its first run was found leaves nothing behind" {
+test "a thread deleted before its first run was found is forgotten, but not that the question may have run" {
     for stop in [false, true] {
         let s = t3t_ready()
         let effs = t3t_ask(mut s, "Why?", 0)
@@ -397,6 +397,6 @@ test "a thread deleted before its first run was found leaves nothing behind" {
         }
         let (first, _) = t3t_call(t3t_answer(mut s, find, "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}", 110), "t3_thread_read")
         let _ = t3t_refuse(mut s, first, "thread_not_found", 120)
-        assert s.rows.len() == 0 && s.detached.len() == 0 && !s.ops.any(|o: T3Op| -> bool { o.phase is T3Phase.Uncertain })
+        assert s.rows.len() == 0 && s.detached.len() == 0 && t3_net_fate(s, T3T_SID) == .Some(T3Fate.Maybe) && t3_net_is_spent(s, T3T_SID)
     }
 }
