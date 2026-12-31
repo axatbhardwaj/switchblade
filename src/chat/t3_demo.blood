@@ -5,17 +5,14 @@ priv const T3_DEMO_CATALOG: str = "{\"providers\":[{\"providerInstanceId\":\"cla
 
 /// Connect in `--demo`: no server, just the made-up catalog.
 priv fn app_t3_demo_connect(mut st: LauncherState) {
-    st.overrides.t3_enabled = true
     st.live.http.t3.conn = T3Conn.Ready
     if json_parse(T3_DEMO_CATALOG) is .Some(v) && t3_decode_catalog(v) is .Some(cat) { st.live.http.t3.catalog = cat }
-    app_ai_sync_command(mut st)
-    app_ai_claim_chat(mut st)
+    app_ai_set_t3(mut st, true)
 }
 
 /// Put Ask AI in the T3 Code state `name` asks for (`--headless-card t3-…`). Other names change nothing.
 priv fn t3_demo_proof(mut st: LauncherState, name: str, now_ns: u64) {
     if !name.starts_with("t3-") { return () }
-    st.overrides.t3_enabled = true
     st.chat = ChatState.new(1)
     app_t3_demo_connect(mut st)
     match name {
