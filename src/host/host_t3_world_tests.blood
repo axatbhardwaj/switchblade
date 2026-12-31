@@ -219,6 +219,8 @@ test "a revoke that is neither stored nor confirmed is said once" {
             app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, std.sys.Clock.now()))
             t3t_raw_reply(mut st, mut vs, host, "token=token-late", 503, "")
             assert st.overlay.toast.contains("Sharing & access")
+            t3w_tick(mut st, 0)
+            t3w_tick(mut st, 5_100)
             app_clear_toast(mut st)
             t3w_tick(mut st, 61_000)
             t3t_raw_reply(mut st, mut vs, host, "token=token-late", 503, "")
