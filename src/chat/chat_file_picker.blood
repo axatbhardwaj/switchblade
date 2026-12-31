@@ -157,7 +157,7 @@ priv fn chat_file_picker_visible(chat: ChatState) -> bool {
 
 /// Synchronize `st.chat.file_picker` with `st.query` and the current caret position.
 priv fn app_chat_file_picker_sync(mut st: LauncherState) {
-    if !(st.mode is ViewMode.Chat) || st.chat.picker.open || st.input.query_cursor != st.input.query_anchor {
+    if !(st.mode is ViewMode.Chat) || st.chat.picker.open || st.chat.backend is AiBackend.T3Code || st.input.query_cursor != st.input.query_anchor {
         if st.chat.file_picker.open {
             st.chat.file_picker.open = false
             st.chat.file_picker.items.clear()
