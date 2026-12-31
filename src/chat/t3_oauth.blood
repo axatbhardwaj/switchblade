@@ -274,13 +274,14 @@ priv fn t3_prepare_dir(home: str) -> bool needs { std.sys.Fs } {
     dir.len() > 0 && oca_ensure_dir_0700(dir)
 }
 
-/// Replace a private file (`0600` temp file, then rename), or remove it when `text` is empty.
+/// Replace a private file (`0600` temp file, then rename), or remove it when `text` is empty. True only
+/// when the file really holds `text`, or is really gone.
 priv fn t3_write_file(home: str, name: str, text: str) -> bool needs { Store } {
     let path = t3_file_path(home, name)
     if path.len() == 0 { return false }
     if text.len() == 0 {
         host_unlink_file(path)
-        return true
+        return Store.read_private_checked(path) is ConfigRead.Missing
     }
     host_write_private_path(path, text)
 }
