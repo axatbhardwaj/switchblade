@@ -406,7 +406,7 @@ priv fn t3_on_send(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bo
                 t3_rest(mut op, T3Fate.NotRun)
                 t3_sync_row(mut s, op, mut out)
             }
-            if code == "thread_not_found" || code == "thread_not_sendable" { t3_lose_thread(mut s, mut op, mut out) }
+            if code == "thread_not_found" || code == "thread_not_sendable" { t3_forget_thread(mut s, mut op, mut out) }
         }
         // The follow-up may or may not have run. Sending it again could run it twice.
         _ => t3_mark_uncertain(mut s, mut op, detached, mut out)
