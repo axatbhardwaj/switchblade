@@ -376,6 +376,25 @@ test "picking a model saves it for the next T3 Code thread and leaves the OpenCo
     }
 }
 
+test "the picker draws its selection above the opaque popover" {
+    provide { std.sys.Host, AppTest } {
+        let st = t3t_launcher(ViewMode.Chat)
+        app_chat_picker_open(mut st)
+        let vs = LauncherViewState.new()
+        chat_emit_model_picker(mut vs, st.chat, vt_full())
+        let box_at: Option<u64> = .None
+        let row_at: Option<u64> = .None
+        for i in 0..vs.buffers.quads.len() {
+            let q = vs.buffers.quads[i]
+            if vt_rect(q.rect) == chat_picker_rect(OC_MODEL_PICKER_ROWS) { box_at = .Some(i) }
+            if vt_rect(q.rect) == chat_picker_row_rect(0) && q.flags == LAYER_OV { row_at = .Some(i) }
+        }
+        assert box_at is .Some(b) && row_at is .Some(r) && r > b
+        // The mark on the saved choice sits on the overlay too.
+        assert vs.icons.len() == 1 && (vs.icons[0].kind.to_u32() & 128) != 0
+    }
+}
+
 test "connect signs in once through the browser and disconnect hands Ask AI back to OpenCode" {
     provide { std.sys.Host, std.os.Libc, AppTest } {
         provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
