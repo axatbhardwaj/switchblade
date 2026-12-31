@@ -303,3 +303,121 @@ test "a handoff keeps the waiting follow-up and refreshes the hint" {
         }
     }
 }
+
+test "Disconnect during a first sign-in ends it, even when the token arrives late" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_first")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = resolve_store_home("/synthetic", tmp)
+            st.platform = Platform.Linux
+            st.visible = true
+            app_t3_init(mut st, host, std.sys.Clock.now())
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            HttpSimControl.push_event(sim_http_resp(HttpSimControl.requests()[0].req_id, 201, "{\"client_id\":\"client-new\"}", 0), false)
+            app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+            T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "http://127.0.0.1:3773" })
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            let tok = HttpSimControl.requests()
+            assert tok.len() == 2 && !st.overrides.t3_enabled
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            HttpSimControl.push_event(sim_http_resp(tok[1].req_id, 200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-late\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", 0), false)
+            app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+            assert !st.overrides.t3_enabled && st.live.http.t3.conn == T3Conn.Disconnected && !st.live.http.t3.grant.is_set()
+            assert t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Missing
+        }
+    }
+}
+
+test "Return after an answer that couldn't be read never asks the question again" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-1", "completed"))
+            t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"orchestration_error\",\"message\":\"synthetic\"}")
+            assert st.chat.phase == ChatPhase.Failed
+            let before = t3t_bodies().len()
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            let bodies = t3t_bodies()
+            assert !bodies.any(|b: str| -> bool { b.contains("t3_thread_send") }) && bodies.len() == before + 1 && bodies[before].contains("t3_thread_read")
+            t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"Because\"}]}")
+            assert ChatState.last_assistant_text(st.chat) == "Because" && st.chat.phase != ChatPhase.Failed
+        }
+    }
+}
+
+test "a handoff returns a follow-up that was still waiting for a connection check" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-1", "completed"))
+            t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"Because\"}]}")
+            st.live.http.t3.last_ok_ns = 1
+            app_chat_submit(mut st, host, "And then?", std.sys.Clock.now())
+            assert !t3t_bodies().any(|b: str| -> bool { b.contains("t3_thread_send") })
+            app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, std.sys.Clock.now())
+            assert st.live.http.t3.ops.len() == 0 && st.query == "And then?"
+        }
+    }
+}
+
+test "a revoke queue that can't be read is never overwritten" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_queue")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = resolve_store_home("/synthetic", tmp)
+            st.platform = Platform.Linux
+            st.overrides.t3_enabled = true
+            assert t3_prepare_dir(st.home) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(t3t_grant()))
+            assert t3_write_file(st.home, T3_REVOKE_FILE, "{\"revokes\":[{\"client_id\":\"client-old\",\"access")
+            app_t3_init(mut st, host, std.sys.Clock.now())
+            st.live.http.t3.conn = T3Conn.Offline
+            app_t3_disconnect(mut st, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            t3t_raw_reply(mut st, mut vs, host, "token=synthetic-token", 503, "")
+            assert t3_read_file(st.home, T3_REVOKE_FILE) is ConfigRead.Text { text } && text.contains("client-old")
+            assert t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Text { text } && text.contains("synthetic-token")
+        }
+    }
+}
+
+test "opening an AI Command result elsewhere still stops the chat set aside under it" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            st.live.ai.stash = .Some(st.chat.clone())
+            st.chat = ChatState {}
+            let _ = ChatState.begin_turn(mut st.chat, "Fix this", std.sys.Clock.now())
+            assert app_ai_result_open(st)
+            app_chat_graduate(mut st, host)
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("t3_thread_interrupt") })
+            assert st.live.http.t3.detached.len() == 1 && st.live.http.t3.rows.len() == 1 && st.live.http.t3.rows[0].kind == T3RowKind.Active
+        }
+    }
+}
