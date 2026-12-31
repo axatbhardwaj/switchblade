@@ -637,7 +637,7 @@ priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: Launcher
 }
 
 /// Release application resources; a schema reset retains the native panel and control socket.
-pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc } {
+pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs } {
     if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
     if st.mode is ViewMode.Scratchpad || st.live.scratchpad.dirty { app_scratchpad_leave(mut st, host) }
     app_plugin_hooks_close_all(mut st, host)
