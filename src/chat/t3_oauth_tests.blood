@@ -37,12 +37,14 @@ test "the grant, revoke queue and ledger survive a round trip and refuse damage"
     assert t3_grant_decode(std.text.replace(t3_grant_encode(g), "3773", "4000")) is .None && t3_grant_decode("{}") is .None
     let revokes = t3_revokes_decode(t3_revokes_encode([T3Revoke { client_id: "client-1", access_token: "token-1" }, T3Revoke { client_id: "client-2", access_token: "token-2" }])) ?? []
     assert revokes.len() == 2 && revokes[1].access_token == "token-2"
-    let row = T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Active, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: "https://app.t3.codes/threads/example-env/example-thread", created_s: 42, sid: "ses_switchblade_t3_1" }
+    let row = T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Active, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: "https://app.t3.codes/threads/example-env/example-thread", created_s: 42, runs: 3, sid: "ses_switchblade_t3_1" }
     let raw = t3_ledger_encode([row.clone(), T3Row { grant_id: T3T_GRANT_ID, request_id: "sb-2", created_s: 43 }])
     assert !raw.contains("ses_switchblade_t3_1")
-    assert t3_ledger_decode(raw) is .Some(rows) && rows.len() == 2 && rows[0].kind == T3RowKind.Active && rows[0].link == row.link && rows[0].sid == "" && rows[1].kind == T3RowKind.PendingLaunch && rows[1].created_s == 43
+    assert t3_ledger_decode(raw) is .Some(rows) && rows.len() == 2 && rows[0].kind == T3RowKind.Active && rows[0].link == row.link && rows[0].sid == "" && rows[0].runs == 3 && rows[1].kind == T3RowKind.PendingLaunch && rows[1].created_s == 43
+    // A line without the run count is still good. Its thread just isn't known to be only ours.
+    assert t3_ledger_decode(std.text.replace(raw, "\t42\t3\n", "\t42\n")) is .Some(old) && old[0].runs == 0 && old[0].created_s == 42
     assert t3_ledger_decode("") is .Some(none) && none.len() == 0
-    for (from, to) in [("active", "mystery"), ("thread-a", ""), ("app.t3.codes", "evil.example"), ("\t42\n", "\n"), (T3T_GRANT_ID, "short")] { assert t3_ledger_decode(std.text.replace(raw, from, to)) is .None }
+    for (from, to) in [("active", "mystery"), ("thread-a", ""), ("app.t3.codes", "evil.example"), ("\t42\t3\n", "\n"), ("\t42\t3\n", "\t42\tx\n"), (T3T_GRANT_ID, "short")] { assert t3_ledger_decode(std.text.replace(raw, from, to)) is .None }
 }
 
 test "every connection gets its own random 128-bit grant id" {
@@ -83,6 +85,6 @@ test "private files are 0600 in a 0700 folder and never read through a symlink" 
 test "a ledger time outside the calendar is damage, not a reason to prune" {
     let row = T3Row { grant_id: T3T_GRANT_ID, request_id: "sb-1", created_s: 42 }
     for bad in ["18446744073709551615", "9223372036854775807", "253402300801"] {
-        assert t3_ledger_decode(std.text.replace(t3_ledger_encode([row.clone()]), "\t42\n", "\t$bad\n")) is .None
+        assert t3_ledger_decode(std.text.replace(t3_ledger_encode([row.clone()]), "\t42\t0\n", "\t$bad\t0\n")) is .None
     }
 }
