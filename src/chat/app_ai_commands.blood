@@ -212,6 +212,8 @@ priv fn app_ai_continue_in_chat(mut st: LauncherState, host: HostHandle, now_ns:
         .None => return ()
     }
     st.live.ai.stash = .None
+    // Told on the next tick, so no later message covers it and a closed panel still gets it.
+    if app_t3_unsent_text(st, old).len() > 0 { st.live.http.t3.events.push(T3Event.Notice { msg: "Continued in Chat. The question waiting for T3 Code was dropped" }) }
     if !ChatState.is_adopted(old) && (old.turns.len() > 0 || old.session_created) {
         app_ai_drop_session(mut st, host, old.backend, ChatState.session_id(old), now_ns)
     }
