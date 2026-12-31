@@ -249,6 +249,8 @@ _Static_assert(offsetof(ConfettiUniforms, field_dv) == 76, "ConfettiUniforms.fie
 #define SWITCHBLADE_HTTP_STOP_HEAD      4u
 #define SWITCHBLADE_HTTP_PUBLIC_ONLY    8u
 #define SWITCHBLADE_HTTP_RETAIN_METRICS 16u
+// Ignore proxy settings, so loopback credentials never reach a proxy.
+#define SWITCHBLADE_HTTP_NO_PROXY       32u
 
 #ifdef __cplusplus
 extern "C" {
@@ -399,6 +401,11 @@ uint64_t switchblade_mac_weather_locale(uint8_t *buf, uint64_t cap);
 uint64_t switchblade_mac_http_send(uint64_t host, uint64_t req_id, const uint8_t *spec, uint64_t spec_len, const uint8_t *body, uint64_t body_len);
 uint64_t switchblade_mac_http_cancel(uint64_t host, uint64_t req_id);
 uint64_t switchblade_mac_http_drain(uint64_t host, uint8_t *buf, uint64_t cap);
+// T3 Code sign-in: one loopback callback listener with PKCE values (Linux). Returns 0 where unsupported.
+// start writes `port<TAB>state<TAB>challenge<TAB>verifier`; poll writes `P`, `C<TAB>code<TAB>iss`, `E<TAB>error`, `T` or `F`.
+uint64_t switchblade_mac_t3_oauth_start(uint64_t host, uint64_t timeout_ms, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_t3_oauth_poll(uint64_t host, uint8_t *buf, uint64_t cap);
+uint64_t switchblade_mac_t3_oauth_cancel(uint64_t host);
 uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint8_t *data, uint64_t data_len, uint64_t max_w, uint64_t max_h, const uint8_t *dest_path, uint64_t dest_len);
 uint64_t switchblade_mac_schedule_request(uint64_t host, uint64_t days, uint64_t ask_perm);
 uint64_t switchblade_mac_schedule_read(uint64_t host, uint8_t *buf, uint64_t cap);
