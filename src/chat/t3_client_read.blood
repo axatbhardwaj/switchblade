@@ -21,7 +21,8 @@ priv fn t3_older_page(mut scan: T3Scan, value: std.json.Value, prev_run_id: str)
     .Ok(.Some(earlier))
 }
 
-priv fn t3_on_activity(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock) {
+priv fn t3_on_activity(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bool, now: T3Clock, mut out: Vec<T3Effect>) {
+    if t3_thread_gone(reply) { t3_on_deleted(mut s, mut op, detached, mut out); return () }
     // Neither an approval nor its answer adds time once the time is up. The deadline check that follows stops it.
     if t3_out_of_time(op, now) {
         op.scan = T3Scan {}
@@ -93,6 +94,13 @@ priv fn t3_read_next(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
     t3_rest(mut op, T3Fate.Answered)
 }
 
+/// The answer went with its thread. The question did run, so asking it again is for the user to decide.
+priv fn t3_answer_gone(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
+    t3_fail(mut s, mut op, 0, "The thread was deleted in T3 Code, and its answer with it")
+    t3_forget_thread(mut s, mut op, mut out)
+    t3_rest(mut op, T3Fate.Maybe)
+}
+
 priv fn t3_read_failed(mut s: T3NetState, mut op: T3Op) {
     t3_fail(mut s, mut op, 0, "Couldn't read the full answer — press Ctrl+J to open it in T3 Code")
     t3_rest(mut op, T3Fate.Unread)
@@ -106,10 +114,13 @@ priv fn t3_next_offset(item: std.json.Value, from: u64) -> Result<Option<u64>, (
     if next > from && json_str(item, "text").len() > 0 { .Ok(.Some(next)) } else { .Err(()) }
 }
 
-priv fn t3_on_messages(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock) {
+priv fn t3_on_messages(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock, mut out: Vec<T3Effect>) {
     let value = match reply {
         T3Reply.Data { value } => value
-        T3Reply.Failure { .. } => { t3_read_failed(mut s, mut op); return () }
+        T3Reply.Failure { .. } => {
+            if t3_thread_gone(reply) { t3_answer_gone(mut s, mut op, mut out) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
         _ => {
             if t3_back_off(mut op, now) { return () }
             if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, false) } else { t3_read_failed(mut s, mut op) }
@@ -137,10 +148,13 @@ priv fn t3_on_messages(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3C
     }
 }
 
-priv fn t3_on_item_text(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock) {
+priv fn t3_on_item_text(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock, mut out: Vec<T3Effect>) {
     let value = match reply {
         T3Reply.Data { value } => value
-        T3Reply.Failure { .. } => { t3_read_failed(mut s, mut op); return () }
+        T3Reply.Failure { .. } => {
+            if t3_thread_gone(reply) { t3_answer_gone(mut s, mut op, mut out) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
         _ => {
             if t3_back_off(mut op, now) { return () }
             if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, false) } else { t3_read_failed(mut s, mut op) }
