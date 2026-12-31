@@ -143,7 +143,7 @@ priv fn t3_drive_all(mut s: T3NetState, now: T3Clock, mut out: Vec<T3Effect>) {
 priv fn t3_drop_contact(mut s: T3NetState, code: u64, msg: str, mut out: Vec<T3Effect>) {
     let wires = std.mem.take(mut s.wires)
     for w in move wires {
-        if w.kind is T3WireKind.Revoke || w.kind is T3WireKind.RevokeQueued || w.kind is T3WireKind.Register || w.kind is T3WireKind.Token {
+        if w.kind is T3WireKind.Revoke || w.kind is T3WireKind.RevokeQueued || w.kind is T3WireKind.Register || w.kind is T3WireKind.Token || w.kind is T3WireKind.StrayToken {
             s.wires.push(w)
         } else if w.sent {
             out.push(T3Effect.Cancel { wire_id: w.id })
@@ -195,7 +195,7 @@ priv fn t3_net_on_http(mut s: T3NetState, wire_id: u64, ev: HttpEvent, now: T3Cl
     }
     let wire = found ?? return out
     match wire.kind {
-        T3WireKind.Register | T3WireKind.Token | T3WireKind.Revoke | T3WireKind.RevokeQueued => t3_on_auth_reply(mut s, wire, ev, now, mut out)
+        T3WireKind.Register | T3WireKind.Token | T3WireKind.StrayToken | T3WireKind.Revoke | T3WireKind.RevokeQueued => t3_on_auth_reply(mut s, wire, ev, now, mut out)
         T3WireKind.Initialized => {
             if ev.kind is HttpEventKind.Response && ev.status >= 200 && ev.status <= 299 {
                 s.session.ready = true
