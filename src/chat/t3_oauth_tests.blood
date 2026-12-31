@@ -44,7 +44,7 @@ test "the grant, revoke queue and ledger survive a round trip and refuse damage"
     // A line without the run count is still good. Its thread just isn't known to be only ours.
     assert t3_ledger_decode(std.text.replace(raw, "\t42\t3\n", "\t42\n")) is .Some(old) && old[0].runs == 0 && old[0].created_s == 42
     assert t3_ledger_decode("") is .Some(none) && none.len() == 0
-    for (from, to) in [("active", "mystery"), ("thread-a", ""), ("app.t3.codes", "evil.example"), ("\t42\t3\n", "\n"), ("\t42\t3\n", "\t42\tx\n"), (T3T_GRANT_ID, "short")] { assert t3_ledger_decode(std.text.replace(raw, from, to)) is .None }
+    for (from, to) in [("active", "mystery"), ("thread-a", ""), ("app.t3.codes", "evil.example"), ("active\tsb-1\tthread-a", "uncertain\tsb-1\t"), ("\t42\t3\n", "\n"), ("\t42\t3\n", "\t42\tx\n"), (T3T_GRANT_ID, "short")] { assert t3_ledger_decode(std.text.replace(raw, from, to)) is .None }
 }
 
 test "every connection gets its own random 128-bit grant id" {
