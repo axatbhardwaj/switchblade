@@ -17,6 +17,7 @@ priv fn t3w_start(home: str) -> LauncherState needs { AppServices, std.sys.Fs, s
     st.platform = Platform.Linux
     st.visible = true
     st.overrides.t3_enabled = true
+    assert save_t3_lines(home, st.overrides)
     app_t3_init(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
     app_t3_tick(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
     st
@@ -96,13 +97,13 @@ test "programs Switchblade starts don't inherit the lock" {
             let tmp_cleanup = tmp.clone()
             defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
             let st = t3w_start(t3w_home(tmp))
-            assert st.live.t3.lock >= 0
+            assert st.live.t3.dir >= 0
             // The kernel lists open flags in octal. `02000000` closes the file when another program starts.
-            let info = std.sys.Fs.read_text("/proc/self/fdinfo/${st.live.t3.lock}")?
+            let info = std.sys.Fs.read_text("/proc/self/fdinfo/${st.live.t3.dir}")?
             let flags = for line in std.text.split(info, "\n") { if line.starts_with("flags:") { break std.text.trim(line[6..line.len()]) } } else { "" }
             assert flags.len() >= 7 && ((flags.byte(flags.len() - 7) - '0') & 2) != 0
             app_t3_shutdown(mut st, HostHandle { raw: 0 })
-            assert st.live.t3.lock < 0
+            assert st.live.t3.dir < 0
         }
     }
 }
