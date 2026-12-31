@@ -294,7 +294,7 @@ priv fn t3_dispatch_launch(mut s: T3NetState, mut op: T3Op, now: T3Clock, mut ou
         op.done = true
         return ()
     }
-    if replaced { s.events.push(T3Event.Notice { msg: "Saved T3 model isn't available — using ${s.catalog.label_for(model)}" }) }
+    if replaced { s.events.push(T3Event.Notice { msg: "Saved T3 model isn't available — using ${s.catalog.label_for(model)}", act: false }) }
     op.model = model
     op.request_id = t3_alloc_request(mut s)
     op.grant_id = s.grant.grant_id.clone()
