@@ -168,17 +168,21 @@ priv fn t3_revokes_encode(items: Vec<T3Revoke>) -> str {
     "{\"revokes\":[${std.text.join(parts, ",")}]}\n"
 }
 
-priv fn t3_revokes_decode(raw: str) -> Vec<T3Revoke> {
+/// Decode the revoke queue, or `None` when any part is damaged, so no credential is dropped unnoticed.
+priv fn t3_revokes_decode(raw: str) -> Option<Vec<T3Revoke>> {
     let out: Vec<T3Revoke> = []
-    let v = json_parse(raw) ?? return out
-    if json_get(v, "revokes") is .Some(std.json.Value.List { items }) {
-        for i in 0..items.len() {
-            let it = items[i]
-            let r = T3Revoke { client_id: json_str(it, "client_id"), access_token: json_str(it, "access_token") }
-            if t3_secret_ok(r.client_id) && t3_secret_ok(r.access_token) { out.push(r) }
-        }
+    let v = json_parse(raw) ?? return .None
+    let items = match json_get(v, "revokes") {
+        .Some(std.json.Value.List { items }) => items
+        _ => return .None
     }
-    out
+    for i in 0..items.len() {
+        let it = items[i]
+        let r = T3Revoke { client_id: json_str(it, "client_id"), access_token: json_str(it, "access_token") }
+        if !t3_secret_ok(r.client_id) || !t3_secret_ok(r.access_token) { return .None }
+        out.push(r)
+    }
+    .Some(out)
 }
 
 pub fn T3RowKind.slug(k: T3RowKind) -> str {
