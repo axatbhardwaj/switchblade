@@ -187,7 +187,9 @@ pub struct T3NetState {
     pub session: T3Session = T3Session {}
     pub catalog: T3Catalog = T3Catalog {}
     pub saved_model: str = ""
+    /// The saved model the last finished search was for, and the one a running search is for.
     pub searched: str = ""
+    pub searching: str = ""
     pub ops: Vec<T3Op> = []
     pub detached: Vec<T3DetachedOp> = []
     pub rows: Vec<T3Row> = []
@@ -306,6 +308,7 @@ priv fn t3_drop_wire(mut s: T3NetState, id: u64, mut out: Vec<T3Effect>) {
 /// Ask for the live model list; `search` widens it to models the short list leaves out.
 priv fn t3_refresh_catalog(mut s: T3NetState, search: str, mut out: Vec<T3Effect>) {
     if s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Catalog || w.kind is T3WireKind.Search }) { return () }
+    if search.len() > 0 { s.searching = s.saved_model.clone() }
     let wire = t3_new_wire(mut s, if search.len() > 0 { T3WireKind.Search } else { T3WireKind.Catalog })
     let args = if search.len() > 0 { "{\"search\":${jstr(search)}}" } else { "{}" }
     let _ = t3_call(mut s, wire, "orchestrator_capabilities", args, mut out)
@@ -313,14 +316,11 @@ priv fn t3_refresh_catalog(mut s: T3NetState, search: str, mut out: Vec<T3Effect
 
 /// True when a launch or send may leave now. Otherwise it starts whatever has to happen first.
 priv fn t3_can_dispatch(mut s: T3NetState, needs_model: bool, now: T3Clock, mut out: Vec<T3Effect>) -> bool {
-    // The answer on its way may name the saved model.
-    if needs_model && s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Search }) { return false }
     if !s.session.ready || s.last_ok_ns == 0 || now.ns > s.last_ok_ns + T3_FRESH_NS || (needs_model && !s.catalog.loaded) {
         t3_refresh_catalog(mut s, "", mut out)
         return false
     }
     if needs_model && s.searched != s.saved_model && s.catalog.needs_search(s.saved_model) {
-        s.searched = s.saved_model.clone()
         t3_refresh_catalog(mut s, t3_model_search_term(s.saved_model), mut out)
         return false
     }
@@ -477,7 +477,10 @@ priv fn t3_on_mcp_reply(mut s: T3NetState, move wire: T3Wire, ev: HttpEvent, now
         T3WireKind.Catalog | T3WireKind.Search => match reply {
             T3Reply.Data { value } => {
                 if t3_decode_catalog(value) is .Some(cat) {
-                    if wire.kind is T3WireKind.Search { T3Catalog.merge(mut s.catalog, cat) } else {
+                    if wire.kind is T3WireKind.Search {
+                        T3Catalog.merge(mut s.catalog, cat)
+                        s.searched = s.searching.clone()
+                    } else {
                         s.catalog = cat
                         s.searched = ""
                     }
@@ -512,7 +515,7 @@ priv fn t3_fail_unsent(mut s: T3NetState, msg: str) {
 
 priv fn t3_net_tick(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
-    if s.conn is T3Conn.Ready && !s.grant.is_live(now.s) { t3_auth_lost(mut s, mut out) }
+    if (s.conn is T3Conn.Ready || s.conn is T3Conn.Offline) && !s.grant.is_live(now.s) { t3_auth_lost(mut s, mut out) }
     if s.sweep_due_ns > 0 && now.ns >= s.sweep_due_ns && s.conn is T3Conn.Ready { t3_sweep(mut s) }
     t3_drive_all(mut s, now, mut out)
     t3_continue_disconnect(mut s, now, mut out)
