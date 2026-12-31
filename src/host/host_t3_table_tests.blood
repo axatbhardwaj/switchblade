@@ -6,10 +6,10 @@ namespace switchblade
 @derive(Copy, Eq)
 enum T3Card { Blank, Unsent, Launching, Running, Held, Reading, Answered, Unread, Empty, WaitingSend, NotSent, Uncertain }
 @derive(Copy, Eq)
-enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect, OutageReturn, BusyPicker, TimeLimit, AskFromRoot }
+enum T3Act { Nothing, Return, ReturnTwice, Draft, Esc, Handoff, HandoffFails, New, Continue, ResultHandoff, Dismiss, Translate, Connect, Disconnect, Close, AuthLost, SigningIn, Offline, EscReturn, OutageDisconnect, AuthLostDisconnect, OutageReturn, BusyPicker, TimeLimit, AskFromRoot, DisconnectAsk }
 
 priv const T3H_CARDS: Vec<T3Card> = [T3Card.Blank, T3Card.Unsent, T3Card.Launching, T3Card.Running, T3Card.Held, T3Card.Reading, T3Card.Answered, T3Card.Unread, T3Card.Empty, T3Card.WaitingSend, T3Card.NotSent, T3Card.Uncertain]
-priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect, T3Act.OutageReturn, T3Act.BusyPicker, T3Act.TimeLimit, T3Act.AskFromRoot]
+priv const T3H_ACTS: Vec<T3Act> = [T3Act.Nothing, T3Act.Return, T3Act.ReturnTwice, T3Act.Draft, T3Act.Esc, T3Act.Handoff, T3Act.HandoffFails, T3Act.New, T3Act.Continue, T3Act.ResultHandoff, T3Act.Dismiss, T3Act.Translate, T3Act.Connect, T3Act.Disconnect, T3Act.Close, T3Act.AuthLost, T3Act.SigningIn, T3Act.Offline, T3Act.EscReturn, T3Act.OutageDisconnect, T3Act.AuthLostDisconnect, T3Act.OutageReturn, T3Act.BusyPicker, T3Act.TimeLimit, T3Act.AskFromRoot, T3Act.DisconnectAsk]
 
 priv fn t3h_card_name(c: T3Card) -> str {
     match c {
@@ -54,6 +54,7 @@ priv fn t3h_act_name(a: T3Act) -> str {
         T3Act.BusyPicker => "return after a failed model list"
         T3Act.TimeLimit => "time limit"
         T3Act.AskFromRoot => "ask from Root after a handoff"
+        T3Act.DisconnectAsk => "ask while disconnecting"
     }
 }
 
@@ -97,7 +98,7 @@ priv fn t3h_asked(text: str) -> u64 needs { HttpSimControl } {
 
 /// Every place typed text can still be seen or come back from.
 priv fn t3h_keeps(st: LauncherState, text: str) -> bool needs { HttpSimControl } {
-    if st.query.contains(text) || st.chat.held_prompt.contains(text) || t3h_asked(text) > 0 || st.overlay.toast.contains("was dropped") { return true }
+    if st.query.contains(text) || st.chat.held_prompt.contains(text) || t3h_asked(text) > 0 || st.overlay.toast.contains("was dropped") || st.live.t3.returned.contains(text) { return true }
     if st.chat.turns.any(|t: ChatTurn| -> bool { t.user_prompt.contains(text) }) { return true }
     st.live.ai.stash is .Some(c) && (c.held_prompt.contains(text) || c.turns.any(|t: ChatTurn| -> bool { t.user_prompt.contains(text) }))
 }
@@ -230,6 +231,14 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
             if follow && !st.query.contains("And then?") { bad.push("asking from Root lost the returned text") }
             if t3h_asked("Something new") > 1 || st.chat.turns.len() != 1 { bad.push("the Root question went wrong") }
         }
+        T3Act.DisconnectAsk => {
+            if aside { return [] }
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+            app_t3_tick(mut st, host, now)
+            st.query = "Something new"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            if st.live.http.t3.conn is T3Conn.Disconnecting && st.query != "Something new" { bad.push("a question asked while disconnecting left the composer") }
+        }
         T3Act.AuthLostDisconnect => {
             if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return [] }
             app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
@@ -246,20 +255,24 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
         for text in ["Draft text", "And then?"] { if (text == "Draft text" || follow) && !st.query.contains(text) { bad.push("$text isn't in the composer after reopening") } }
     }
     // Typed text is never lost, except by the two commands that end a conversation.
-    let off = act is T3Act.Disconnect || act is T3Act.OutageDisconnect || act is T3Act.AuthLostDisconnect
+    let off = act is T3Act.Disconnect || act is T3Act.DisconnectAsk || act is T3Act.OutageDisconnect || act is T3Act.AuthLostDisconnect
     let ended = act is T3Act.New || off
     if !(card is T3Card.Blank) && !ended && !t3h_keeps(st, "Why?") { bad.push("the question is gone") }
-    if follow && !ended && !t3h_keeps(st, "And then?") { bad.push("the follow-up is gone") }
+    // A question that already failed on screen may go with its chat when the user starts a new one.
+    let let_go = act is T3Act.New && card is T3Card.NotSent
+    if follow && !let_go && !t3h_keeps(st, "And then?") { bad.push("the follow-up is gone") }
     if draft && !t3h_keeps(st, "Draft text") { bad.push("the draft is gone") }
     // --- the healthy server finishes it
     let t = now
     let quiet: u64 = 0
     let rounds: u64 = 0
     let told = false
+    let told_drop = st.overlay.toast.contains("was dropped")
     while quiet < 6 && rounds < 120 {
         rounds = rounds + 1
         t = t + 10_000_000
         if st.overlay.toast.contains("still be going") { told = true }
+        if st.overlay.toast.contains("was dropped") { told_drop = true }
         if t3h_answer(mut st, mut vs, host, mut x, .None, t) { quiet = 0 } else {
             quiet = quiet + 1
             t = t + 3_100_000_000
@@ -268,8 +281,12 @@ priv fn t3h_cell(home: str, card: T3Card, aside: bool, act: T3Act) -> Vec<str> n
         }
     }
     if rounds >= 120 { bad.push("it never comes to rest") }
+    if follow && !(act is T3Act.New) && !t3h_keeps(st, "And then?") && !told_drop { bad.push("the follow-up is gone in the end") }
     // A question that finished is never asked again. Sending it is the user's one Return.
     if t3h_asked("And then?") > 1 { bad.push("the follow-up went out twice") }
+    // Left alone, a follow-up that waits goes out by itself, whatever covers its chat.
+    let alone = act is T3Act.Nothing || act is T3Act.Translate || act is T3Act.Close || act is T3Act.Dismiss || act is T3Act.Connect
+    if (card is T3Card.Held || card is T3Card.WaitingSend) && alone && t3h_asked("And then?") != 1 { bad.push("the follow-up never went out") }
     let finished = card is T3Card.Reading || card is T3Card.Answered || card is T3Card.Unread || card is T3Card.Empty || card is T3Card.WaitingSend || card is T3Card.NotSent
     if finished && t3h_asked("Why?") != first { bad.push("a finished question was asked again") }
     // Only pressing Return twice may repeat a question that may have run.
