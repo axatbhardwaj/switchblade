@@ -4,6 +4,7 @@ namespace switchblade
 /// Records the order of private writes and browser launches in the simulated clipboard's queue.
 priv layer StoreSpy: Store needs { ClipboardSimControl } {
     fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; true }
+    fn read_config(home: str, name: str) -> ConfigRead { let _ = home; let _ = name; ConfigRead.Missing }
     fn read_private(path: str) -> str { let _ = path; "" }
     fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
     fn write_private(path: str, text: str) -> bool { if path.ends_with(T3_LEDGER_FILE) { ClipboardSimControl.push_poll_text(text) }; true }
