@@ -28,7 +28,8 @@ priv fn app_t3_note_dropped(mut st: LauncherState, chat: ChatState, hidden: bool
     st.live.http.t3.events.push(T3Event.Notice { msg: "The question waiting for T3 Code was dropped", act: false })
 }
 
-/// T3 Code is being switched off: keep what the user typed and never sent, for the next T3 Code chat.
+/// T3 Code is being switched off: keep what the user typed and never sent, for the next T3 Code chat. Taking a
+/// text marks it as returned, so it is kept once however many steps the switch has.
 priv fn app_t3_keep_unsent(mut st: LauncherState) {
     let kept: Vec<str> = []
     if st.live.t3.returned.len() > 0 { kept.push(st.live.t3.returned.clone()) }
@@ -38,6 +39,7 @@ priv fn app_t3_keep_unsent(mut st: LauncherState) {
             kept.push(text)
             let chat = old.clone()
             chat.held_prompt = ""
+            t3_net_text_returned(mut st.live.http.t3, ChatState.session_id(chat))
             st.live.ai.stash = .Some(chat)
         }
     }
@@ -45,6 +47,7 @@ priv fn app_t3_keep_unsent(mut st: LauncherState) {
     if open.len() > 0 {
         kept.push(open)
         st.chat.held_prompt = ""
+        t3_net_text_returned(mut st.live.http.t3, ChatState.session_id(st.chat))
     }
     st.live.t3.returned = std.text.join(kept, " ")
 }
