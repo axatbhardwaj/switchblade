@@ -42,8 +42,8 @@ priv fn app_ai_set_t3(mut st: LauncherState, on: bool) {
         t3_net_forget_chats(mut st.live.http.t3)
         app_ai_reset_t3_chats(mut st)
     }
-    app_ai_sync_command(mut st)
     app_ai_claim_chat(mut st)
+    app_ai_label(mut st)
 }
 
 /// Ask AI is opening: settle whose chat it is, and bring back text a handoff returned.
@@ -95,12 +95,6 @@ priv fn t3_server_status(s: T3NetState) -> OcServerStatus {
     }
 }
 
-/// Ask AI's Root subtitle names the backend that will answer: the open conversation's own, or a new one's.
-priv fn app_ai_sync_command(mut st: LauncherState) {
-    let subtitle = if app_ai_next_backend(st) is AiBackend.T3Code { "Quick answer from your T3 Code models" } else { "Quick read-only answer via OpenCode" }
-    for i in 0..st.catalog.cmds.len() { if st.catalog.cmds[i].action is SystemAction.OpenChat { st.catalog.cmds[i].subtitle = subtitle.clone() } }
-}
-
 /// The backend the next question goes to: the open conversation's own, or a new one's.
 priv fn app_ai_next_backend(st: LauncherState) -> AiBackend {
     if app_ai_result_open(st) { AiBackend.OpenCode } else if app_ai_chat_is_blank(st) { app_ai_new_backend(st) } else { st.chat.backend }
@@ -108,10 +102,26 @@ priv fn app_ai_next_backend(st: LauncherState) -> AiBackend {
 
 priv fn app_ai_next_name(st: LauncherState) -> str { if app_ai_next_backend(st) is AiBackend.T3Code { "T3 Code" } else { "OpenCode" } }
 
-/// Root's Ask AI fallback row says who will answer.
-priv fn app_ai_label_fallback(mut st: LauncherState) {
+/// Name whoever will answer on every Ask AI entry: the command, and the rows Root shows right now.
+priv fn app_ai_label(mut st: LauncherState) {
+    st.live.t3.named = app_ai_next_backend(st)
+    let subtitle = if st.live.t3.named is AiBackend.T3Code { "Quick answer from your T3 Code models" } else { "Quick read-only answer via OpenCode" }
+    let slug = ""
+    for i in 0..st.catalog.cmds.len() { if st.catalog.cmds[i].action is SystemAction.OpenChat {
+        st.catalog.cmds[i].subtitle = subtitle.clone()
+        slug = st.catalog.cmds[i].slug.clone()
+    } }
     let name = app_ai_next_name(st)
-    for i in 0..st.rows.len() { if st.rows[i].ask_prompt.len() > 0 { st.rows[i].subtitle = name.clone() } }
+    for i in 0..st.rows.len() {
+        if st.rows[i].ask_prompt.len() > 0 { st.rows[i].subtitle = name.clone() } else if slug.len() > 0 && st.rows[i].kind is DisplayRowKind.Command && st.rows[i].uri_key == slug { st.rows[i].subtitle = subtitle.clone() }
+    }
+}
+
+/// The answer to "who is next" can change while Root is open. Runs every tick.
+priv fn app_ai_sync_labels(mut st: LauncherState) {
+    if app_ai_next_backend(st) == st.live.t3.named { return () }
+    app_ai_label(mut st)
+    st.dirty = true
 }
 
 /// Check before leaving Root or clearing a draft. T3 Code conversations can't take files or screenshots yet,
