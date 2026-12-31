@@ -18,6 +18,9 @@ priv fn t3_abandon_sign_in(mut s: T3NetState, mut out: Vec<T3Effect>) {
     for id in stale { t3_drop_wire(mut s, id, mut out) }
 }
 
+/// What to do about an access that may be left. The footer cuts long text, so these start such a message.
+priv const T3_DO_CHECK: str = "Check Sharing & access in T3 Code"
+priv const T3_DO_REVOKE: str = "Revoke Switchblade in T3 Code"
 priv const T3_MSG_SIGN_IN_BUSY: str = "Switchblade is busy with other requests. Try again."
 
 /// Begin a sign-in on a running loopback listener. A queued revoke goes out first.
@@ -152,7 +155,7 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
             if !s.grant.is_set() { out.push(T3Effect.DropGrant) }
         } else if s.revokes_dirty && !s.revoke_told {
             s.revoke_told = true
-            s.events.push(T3Event.Notice { msg: "Revoke Switchblade in T3 Code → Settings → Sharing & access. An access couldn't be revoked or noted down for later", act: true })
+            s.events.push(T3Event.Notice { msg: "$T3_DO_REVOKE, under Settings → Sharing & access. An access couldn't be revoked or noted down for later", act: true })
         }
         _ => ()
     }
@@ -169,7 +172,7 @@ priv fn t3_net_on_stored(mut s: T3NetState, ok: bool, now: T3Clock) -> Vec<T3Eff
         let kept = s.grant.access_token.clone()
         s.revokes.retain(|r: T3Revoke| -> bool { r.access_token != kept })
         t3_net_connect_failed(mut s, "Couldn't store the T3 Code sign-in")
-        s.events.push(T3Event.Notice { msg: "Check T3 Code → Settings → Sharing & access. The sign-in couldn't be stored, so it was given back. Revoke it there if it is still listed", act: true })
+        s.events.push(T3Event.Notice { msg: "$T3_DO_CHECK, under Settings. The sign-in couldn't be stored, so it was given back. Revoke it there if it is still listed", act: true })
         t3_queue_revoke(mut s, fresh, mut out)
         t3_exchange_over(mut s, mut out)
         t3_retry_revokes(mut s, mut out)
@@ -197,7 +200,7 @@ priv fn t3_may_have_issued(ev: HttpEvent) -> bool {
 
 priv fn t3_note_unknown_access(mut s: T3NetState) {
     s.untold = true
-    s.events.push(T3Event.Notice { msg: "Check T3 Code → Settings → Sharing & access. A sign-in that was cut off or lost may still be valid there", act: true })
+    s.events.push(T3Event.Notice { msg: "$T3_DO_CHECK, under Settings. A sign-in that was cut off or lost may still be valid there", act: true })
 }
 
 /// Revoke a token the server issued and Switchblade won't use. False when the answer holds none to revoke.
