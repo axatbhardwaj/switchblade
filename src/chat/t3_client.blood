@@ -121,7 +121,8 @@ priv fn t3_take(mut s: T3NetState, sid: str, op_gen: u64) -> Option<(T3Op, bool)
 }
 
 priv fn t3_put(mut s: T3NetState, move op: T3Op, detached: bool) {
-    if op.done { return () }
+    // Cleaning up has nothing left to do without a thread.
+    if op.done || (detached && op.phase is T3Phase.Idle && op.thread_id.len() == 0) { return () }
     if detached { s.detached.push(T3DetachedOp { op }) } else { s.ops.push(op) }
 }
 
