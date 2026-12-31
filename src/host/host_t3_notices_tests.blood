@@ -97,21 +97,29 @@ test "a disconnect with nothing to revoke is still said after a restart nobody s
     }
 }
 
-test "what to do fits the footer, however long the reason after it is" {
-    provide { std.sys.Host, AppTest } {
+test "what to do fits the footer of every view and chat" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
         provide { TextMeasure.Proportional } {
-            for start in ["Check", "Revoke Switchblade in"] { for mode in [ViewMode.Root, ViewMode.Chat, ViewMode.Settings] {
-                let act = "$start T3 Code → Settings → Sharing & access."
-                let msg = "$act Something couldn't be read, stored or given back, and this is why it matters"
-                let st = t3t_launcher(mode)
-                st.panel.glass.backdrop = GlassBackdrop.Auto
-                st.platform = Platform.Linux
-                st.overlay.toast = msg.clone()
-                let vs = LauncherViewState.new()
-                render_launcher(mut vs, st, FrameOptions { mode, headless: true, platform: Platform.Linux }, 1764590400, 1_000_000_000)
-                let run = vt_find_run(vs, msg) ?? { assert false; return () }
-                assert view_text_w(act, TYPE_UI, 1) <= vt_rect(run.rect).w
-            } }
+            let narrow: Vec<str> = []
+            for act in [T3_DO_CHECK, T3_DO_REVOKE, "Restart Switchblade to use T3 Code", "Fix overrides.tsv, then restart"] {
+                let msg = "$act, under Settings. Something couldn't be read, stored or given back, and this is why it matters"
+                let views = ["t3-answer", "t3-approval", "t3-stopping", "t3-offline", "t3-reconnect", "root", "clipboard", "gif", "speedtest", "emoji", "camera", "processes", "weather", "dictionary", "timers", "tabs", "windows", "menu_items", "calc-history", "schedule", "contacts", "monitor", "translate", "chat", "scratchpad", "storage", "widgets", "audio", "bluetooth", "snippets", "quicklinks", "settings", "studio3d", "onboarding", "plugin"]
+                for name in views {
+                    let mode = if name.starts_with("t3-") { ViewMode.Chat } else { ViewMode.parse(name) ?? { assert false; return () } }
+                    let st = test_launcher(mode, false)
+                    st.platform = Platform.Linux
+                    t3_demo_proof(mut st, name, 1_000_000_000)
+                    st.overlay.toast = msg.clone()
+                    let vs = LauncherViewState.new()
+                    vs.linux_keys = true
+                    render_launcher(mut vs, st, FrameOptions { mode, headless: true, platform: Platform.Linux }, 1764590400, 1_000_000_000)
+                    let run = vt_find_run(vs, msg) ?? { assert false; return () }
+                    if view_text_w(act, TYPE_UI, 1) > vt_rect(run.rect).w { narrow.push("$name: ${vt_rect(run.rect).w.to_u64()} of ${view_text_w(act, TYPE_UI, 1).to_u64()} for $act") }
+                }
+            }
+            assert T3_MSG_REPLACED.starts_with("Restart Switchblade to use T3 Code.")
+            for n in narrow { let _ = std.os.eprint("  $n\n") ?? () }
+            assert narrow.len() == 0
         }
     }
 }
@@ -124,12 +132,12 @@ test "every message about an access says what to do first" {
             // Queued and saved, the revoke goes on by itself. That text is part of the spec.
             if !blocked && saved && end is T3RevokeEnd.Queued { continue }
             let msg = app_t3_disconnect_notice(st, end, saved)
-            assert msg.starts_with("Check T3 Code → Settings → Sharing & access.") || msg.starts_with("Revoke Switchblade in T3 Code → Settings → Sharing & access.")
+            assert msg.starts_with(T3_DO_CHECK) || msg.starts_with(T3_DO_REVOKE)
         } } }
         st.live.http.t3.revokes = [T3Revoke { client_id: "client-1", access_token: "token-1" }]
         st.live.http.t3.revokes_dirty = true
         st.live.http.t3.grant_blocked = false
-        assert app_t3_disconnect_notice(st, T3RevokeEnd.Queued, true).starts_with("Revoke Switchblade in T3 Code → Settings → Sharing & access.")
+        assert app_t3_disconnect_notice(st, T3RevokeEnd.Queued, true).starts_with(T3_DO_REVOKE)
     }
 }
 
