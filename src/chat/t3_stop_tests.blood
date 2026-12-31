@@ -29,7 +29,7 @@ test "a stop is run-scoped, confirmed by the server, and drops late text" {
 }
 
 test "a run that already ended counts as stopped, even with a newer desktop run on the thread" {
-    for status in ["completed", "interrupted", "failed", "cancelled", "rolled_back"] {
+    for status in ["completed", "interrupted", "failed", "rolled_back"] {
         let s = t3t_ready()
         let intr = t3t_interrupting(mut s)
         assert t3t_sends(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"$status\"}", 1_010)).len() == 0
@@ -59,10 +59,16 @@ test "a question promoted into another run is let go, not followed or stopped" {
         assert t3t_sends(t3t_answer(mut s, wait, moved, 40)).len() == 0 && t3t_is_uncertain(s) && s.ops[0].run_id == "run-1"
         assert t3t_sends(t3t_stop(mut s, 50)).len() == 0
     }
-    // Promoted right before Esc: the interrupt says the original was cancelled, and that settles it.
-    let s = t3t_ready()
-    let intr = t3t_interrupting(mut s)
-    assert t3t_sends(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"cancelled\"}", 1_010)).len() == 0 && t3t_has_stopped(s)
+    // Promoted right before Esc: T3 Code cancels the original and runs the question elsewhere, so
+    // `cancelled` alone proves nothing. One wait tells the two apart, and the new run is left alone.
+    for (run, status) in [("run-1", "cancelled"), ("run-7", "running")] {
+        let s = t3t_ready()
+        let intr = t3t_interrupting(mut s)
+        let (check, body) = t3t_call(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"cancelled\"}", 1_010), "t3_thread_wait")
+        assert body.contains("\"runId\":\"run-1\"") && !t3t_has_stopped(s)
+        assert t3t_sends(t3t_answer(mut s, check, t3t_status(run, status), 1_020)).len() == 0
+        assert t3t_has_stopped(s) == (run == "run-1") && t3t_is_uncertain(s) == (run == "run-7")
+    }
     // The interrupt was accepted, but the confirming wait follows the promoted run.
     let late = t3t_ready()
     let intr2 = t3t_interrupting(mut late)
