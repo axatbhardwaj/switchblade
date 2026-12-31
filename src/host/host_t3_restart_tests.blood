@@ -21,8 +21,8 @@ priv fn t3s_cell(home: str, card: T3Card, aside: bool, act: T3Act, world: T3Worl
     let _ = t3h_begin(mut st, mut vs, host, mut x, card, aside, act, world, now, mut bad) ?? return []
     ran = ran + 1
     // With a full disk it quits before anything could be saved after all.
-    if !(world is T3World.DiskFull) || replies > 0 { app_t3_tick(mut st, host, if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else { now }) }
-    for _ in 0..replies { let _ = t3h_answer(mut st, mut vs, host, mut x, .None, if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else { now }) }
+    if !(world is T3World.DiskFull) || replies > 0 { app_t3_tick(mut st, host, t3h_after(act, now)) }
+    for _ in 0..replies { let _ = t3h_answer(mut st, mut vs, host, mut x, .None, t3h_after(act, now)) }
     let told = st.overlay.toast.contains("still be going")
     let warned = st.overlay.toast.contains("Sharing & access") || st.overlay.toast.contains("after a restart")
     // The server may have heard every question that left, whether or not we live to see its answer.
