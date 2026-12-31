@@ -36,7 +36,11 @@ priv fn app_ai_claim_chat(mut st: LauncherState) {
 /// Switch T3 Code on or off here. Every way of doing that ends up here, so no chat stays on a backend that is
 /// off. Text that never went out is kept for the next T3 Code chat and never goes to the other backend.
 priv fn app_ai_set_t3(mut st: LauncherState, on: bool) {
-    if !on { app_t3_keep_unsent(mut st) }
+    if !on {
+        app_t3_keep_unsent(mut st)
+        app_t3_keep_draft(mut st)
+    }
+    st.dirty = true
     st.overrides.t3_enabled = on
     if !on {
         t3_net_forget_chats(mut st.live.http.t3)
