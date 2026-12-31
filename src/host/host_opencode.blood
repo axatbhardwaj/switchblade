@@ -1,0 +1,245 @@
+/// OpenCode host actions over the shared HTTP router: credentials, connection upkeep, sessions, prompts
+/// and permission replies. The wire state machine is `opencode_client.blood`.
+namespace switchblade
+
+/// True when `home` has a persisted, valid OpenCode password file.
+priv fn app_oc_has_password_for(home: str) -> bool needs { std.sys.Fs } {
+    let (sb_home, user_home) = oc_split_store_home(home)
+    oc_has_password_at(sb_home, user_home)
+}
+
+/// Persist or clear (`pw == ""`) the OpenCode password file under `home` (`0700` dir / `0600` file).
+priv fn app_oc_set_password_for(home: str, pw: str) -> bool needs { Store, std.sys.Fs } {
+    let (sb_home, user_home) = oc_split_store_home(home)
+    oc_set_password_at(sb_home, user_home, pw)
+}
+
+/// Refresh `st.panel.oc_password_set` from disk and mark dirty when it changed.
+priv fn app_oc_sync_password(mut st: LauncherState) needs { std.sys.Fs } {
+    let has_pw = st.is_live() && app_oc_has_password_for(st.home)
+    st.live.http.oc_pw_cached = has_pw
+    if st.panel.oc_password_set != has_pw {
+        st.panel.oc_password_set = has_pw
+        st.dirty = true
+    }
+}
+
+/// Reload cached OpenCode credentials and reconnect SSE after a password-file write or clear.
+priv fn app_oc_on_password_changed(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, std.sys.Fs } {
+    if host.raw == 0 { return () }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_on_password_changed(mut st.live.http.oc, env, now_ns)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+/// Save or clear the OpenCode password file and reload live OpenCode client auth on success.
+priv fn app_oc_set_password(mut st: LauncherState, host: HostHandle, pw: str, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    if !app_oc_set_password_for(st.home, pw) { return false }
+    st.live.http.oc_pw_cached = app_oc_has_password_for(st.home)
+    app_oc_on_password_changed(mut st, host, now_ns)
+    true
+}
+
+/// Apply a custom OpenCode base URL (empty resets to env/default) and reconnect if it changed.
+priv fn app_oc_set_url(mut st: LauncherState, host: HostHandle, url: str, now_ns: u64) -> bool needs { Http, std.sys.Fs } {
+    st.live.http.oc_synced_url = url.clone()
+    let env = app_oc_env_for(st)
+    let (ok, effs) = oc_net_set_url(mut st.live.http.oc, std.text.trim(url), env, now_ns)
+    if ok && host.raw != 0 {
+        let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+    }
+    ok
+}
+
+/// Seed OpenCode environment, cached credentials, custom URL, and initial SSE visibility on boot.
+priv fn app_oc_init(mut st: LauncherState, host: HostHandle) needs { Http, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let gh_env = std.os.env("SWITCHBLADE_GITHUB_TOKEN") ?? ""
+    st.live.http.gh_token_disabled = gh_env == "0"
+    let env = oc_read_env()
+    if env.switchblade_home.len() == 0 && env.home.len() == 0 {
+        let (sb_home, user_home) = oc_split_store_home(st.home)
+        env.switchblade_home = sb_home
+        env.home = user_home
+    }
+    st.live.http.oc_env = env.clone()
+    oc_load_auth(mut st.live.http.oc.auth, env, true)
+    let now_ns = std.sys.Clock.now()
+    let url = st.overrides.opencode_url.clone()
+    let _ = app_oc_set_url(mut st, host, url, now_ns)
+    if st.chat.backend is AiBackend.OpenCode { st.chat.configured_model = st.overrides.ai_model.clone() }
+    let ep = oc_resolve_endpoint_cached(st.live.http.oc.auth, env)
+    st.live.http.oc.status.endpoint = ep.base_url
+    st.live.http.oc.status.discovered = st.live.http.oc.auth.custom_url.len() == 0 && !oca_has_env_url(env)
+    if st.chat.backend is AiBackend.OpenCode { st.chat.server = st.live.http.oc.status.clone() }
+    if st.visible && host.raw != 0 {
+        st.live.http.oc_warm_synced = true
+        let weffs = oc_net_warm(mut st.live.http.oc, true, env, now_ns)
+        let _ = app_oc_run_effects(mut st.live.http, host, move weffs)
+        app_oc_probe(mut st, host, now_ns, false)
+    }
+    app_oc_sync_password(mut st)
+}
+
+/// Sync panel visibility, custom URL, Settings password indicator, SSE timers, and queued effects.
+priv fn app_oc_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if !st.is_live() || host.raw == 0 {
+        app_oc_flush(mut st, host, now_ns)
+        return ()
+    }
+    if !st.live.http.oc.auth.loaded {
+        st.live.http.oc_env = oc_read_env()
+        let env0 = app_oc_env_for(st)
+        oc_load_auth(mut st.live.http.oc.auth, env0, false)
+    }
+    if st.overrides.opencode_url != st.live.http.oc_synced_url {
+        let url = st.overrides.opencode_url.clone()
+        let _ = app_oc_set_url(mut st, host, url, now_ns)
+    }
+    if st.visible != st.live.http.oc_warm_synced {
+        let want = st.visible
+        st.live.http.oc_warm_synced = want
+        let env = app_oc_env_for(st)
+        let weffs = oc_net_warm(mut st.live.http.oc, want, env, now_ns)
+        let _ = app_oc_run_effects(mut st.live.http, host, move weffs)
+    }
+    if st.mode is ViewMode.Settings {
+        if !st.live.http.oc_was_settings {
+            app_oc_sync_password(mut st)
+            app_oc_probe(mut st, host, now_ns, true)
+        } else if st.panel.oc_password_set != st.live.http.oc_pw_cached {
+            app_oc_sync_password(mut st)
+        }
+        st.live.http.oc_was_settings = true
+    } else {
+        st.live.http.oc_was_settings = false
+    }
+    if st.mode is ViewMode.Chat && st.visible && st.chat.backend is AiBackend.OpenCode {
+        if !st.live.http.oc_was_chat {
+            st.chat.configured_model = st.overrides.ai_model.clone()
+            app_oc_probe(mut st, host, now_ns, true)
+        }
+        st.live.http.oc_was_chat = true
+    } else {
+        st.live.http.oc_was_chat = false
+    }
+    if st.live.http.oc_reprobe_at_ns > 0 && now_ns >= st.live.http.oc_reprobe_at_ns {
+        st.live.http.oc_reprobe_at_ns = 0
+        app_oc_probe(mut st, host, now_ns, true)
+    }
+    let has_timer = (st.live.http.oc.waiting_ask is .Some)
+        || (st.live.http.oc.sse_op_id == 0 && st.live.http.oc.sse_retry_at_ns > 0)
+    if has_timer {
+        let env = app_oc_env_for(st)
+        let teffs = oc_net_tick(mut st.live.http.oc, env, now_ns)
+        let _ = app_oc_run_effects(mut st.live.http, host, move teffs)
+    }
+    app_oc_flush(mut st, host, now_ns)
+}
+
+/// Milliseconds until the next pending OpenCode reconnect, cold-SSE wait, or queued flush.
+@budget(max_heap_allocs: 0)
+priv fn app_oc_next_wait_ms(http: HttpRouter, now_ns: u64) -> u64 {
+    if http.oc_pending_launches.len() > 0 || http.oc.pending_records.len() > 0 || http.oc_pending_start || http.oc_pending_probe { return 1 }
+    let w = oc_net_next_wait_ms(http.oc, now_ns)
+    if http.oc_reprobe_at_ns > 0 { std.num.min(w, occ_due_ms(http.oc_reprobe_at_ns, now_ns)) } else { w }
+}
+
+/// Cancel every in-flight OpenCode HTTP request and drop pending queued effects.
+priv fn app_oc_shutdown(mut st: LauncherState, host: HostHandle) needs { Http } {
+    let effs = oc_net_shutdown(mut st.live.http.oc)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+    let _ = oc_net_drain(mut st.live.http.oc)
+    st.live.http.oc_pending_launches.clear()
+    st.live.http.oc_warm_synced = false
+}
+
+priv fn app_oc_list_sessions(mut st: LauncherState, host: HostHandle) -> bool needs { Http } {
+    if host.raw == 0 { return false }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_list_sessions(mut st.live.http.oc, env)
+    effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+priv fn app_oc_probe(mut st: LauncherState, host: HostHandle, now_ns: u64, reload: bool) needs { Http, std.sys.Fs } {
+    if host.raw == 0 { return () }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_probe(mut st.live.http.oc, env, now_ns, reload)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+priv fn app_oc_set_session_model(mut st: LauncherState, host: HostHandle, sid: str, model: str) -> bool needs { Http } {
+    if host.raw == 0 || sid.len() == 0 || model.len() == 0 { return false }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_set_session_model(mut st.live.http.oc, sid, model, env)
+    effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+priv fn app_oc_ask(mut st: LauncherState, host: HostHandle, req: OcPrompt) -> bool needs { Http } {
+    if host.raw == 0 || req.sid.len() == 0 || (req.prompt.len() == 0 && req.files.len() == 0) { return false }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_ask(mut st.live.http.oc, req, env)
+    let had_eff = effs.len() > 0
+    let ok = app_oc_run_effects(mut st.live.http, host, move effs)
+    let waiting = st.live.http.oc.waiting_ask is .Some(wa) && wa.sid == req.sid
+    ok && (had_eff || waiting)
+}
+
+priv fn app_oc_generate_text(mut st: LauncherState, host: HostHandle, seq: u64, prompt: str, model: str) -> bool needs { Http } {
+    if host.raw == 0 || seq == 0 || prompt.len() == 0 { return false }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_generate_text(mut st.live.http.oc, seq, prompt, model, env)
+    if effs.len() == 0 { return false }
+    let ok = app_oc_run_effects(mut st.live.http, host, move effs)
+    ok && st.live.http.oc.generate_seq == seq
+}
+
+priv fn app_oc_cancel_generate(mut st: LauncherState, host: HostHandle) needs { Http } {
+    if st.live.http.oc.generate_seq == 0 { return () }
+    let effs = oc_net_cancel_generate(mut st.live.http.oc)
+    if effs.len() > 0 { let _ = app_oc_run_effects(mut st.live.http, host, move effs) }
+}
+
+priv fn app_oc_prompt(mut st: LauncherState, host: HostHandle, req: OcPrompt) -> bool needs { Http } {
+    if host.raw == 0 || req.sid.len() == 0 || req.prompt.len() == 0 { return false }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_prompt(mut st.live.http.oc, req, env)
+    let had_eff = effs.len() > 0
+    let ok = app_oc_run_effects(mut st.live.http, host, move effs)
+    let waiting = st.live.http.oc.waiting_ask is .Some(wa) && wa.sid == req.sid
+    ok && (had_eff || waiting)
+}
+
+priv fn app_oc_interrupt(mut st: LauncherState, host: HostHandle, sid: str) needs { Http } {
+    if host.raw == 0 || sid.len() == 0 { return () }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_interrupt(mut st.live.http.oc, sid, env)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+priv fn app_oc_delete(mut st: LauncherState, host: HostHandle, sid: str) needs { Http } {
+    if host.raw == 0 || sid.len() == 0 { return () }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_delete(mut st.live.http.oc, sid, env)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+priv fn app_oc_unrestrict(mut st: LauncherState, host: HostHandle, sid: str) needs { Http } {
+    if host.raw == 0 || sid.len() == 0 { return () }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_unrestrict(mut st.live.http.oc, sid, env)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+priv fn app_oc_graduate(mut st: LauncherState, host: HostHandle, sid: str, title: str, dir: str) -> bool needs { Http } {
+    if host.raw == 0 || sid.len() == 0 { return false }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_graduate(mut st.live.http.oc, sid, title, dir, env)
+    effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+priv fn app_oc_reply_permission(mut st: LauncherState, host: HostHandle, sid: str, req_id: str, decision: str) -> bool needs { Http } {
+    if host.raw == 0 || sid.len() == 0 || decision.len() == 0 { return false }
+    let env = app_oc_env_for(st)
+    let effs = oc_net_reply_permission(mut st.live.http.oc, sid, req_id, decision, env)
+    effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
+}
