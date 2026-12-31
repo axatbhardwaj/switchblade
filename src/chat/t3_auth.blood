@@ -259,12 +259,14 @@ priv fn t3_net_refused(mut s: T3NetState, sid: str) {
     if t3_op_index(s, sid) is .Some(i) && s.ops[i].phase is T3Phase.Idle { s.ops[i].end = T3End.NotSent }
 }
 
-/// The conversation's newest question never left Switchblade.
-priv fn t3_net_unsent(s: T3NetState, sid: str) -> bool {
+/// The conversation's newest question waits for a connection check or the model list.
+priv fn t3_net_waiting(s: T3NetState, sid: str) -> bool {
     let i = t3_op_index(s, sid) ?? return false
-    let waiting = !s.ops[i].sent && (s.ops[i].phase is T3Phase.Launching || s.ops[i].phase is T3Phase.Sending)
-    waiting || t3_net_end(s, sid) == .Some(T3End.NotSent)
+    !s.ops[i].sent && (s.ops[i].phase is T3Phase.Launching || s.ops[i].phase is T3Phase.Sending)
 }
+
+/// The conversation's newest question never left Switchblade.
+priv fn t3_net_unsent(s: T3NetState, sid: str) -> bool { t3_net_waiting(s, sid) || t3_net_end(s, sid) == .Some(T3End.NotSent) }
 
 /// Read a finished run's answer again. `None` when there is none to read, or no sign-in to read it with.
 priv fn t3_net_reread(mut s: T3NetState, sid: str, now: T3Clock) -> Option<Vec<T3Effect>> {
@@ -330,11 +332,27 @@ priv fn t3_net_thread(s: T3NetState, sid: str) -> str { if t3_op_index(s, sid) i
 priv fn t3_net_unsettle(mut s: T3NetState, sid: str) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
     let i = t3_op_index(s, sid) ?? return out
-    if s.conn is T3Conn.Ready && s.ops[i].phase is T3Phase.Idle && s.ops[i].thread_id.len() > 0 {
+    // A cleanup may have settled an uncertain one behind the open chat.
+    let over = s.ops[i].phase is T3Phase.Idle || s.ops[i].phase is T3Phase.Uncertain
+    if s.conn is T3Conn.Ready && over && s.ops[i].thread_id.len() > 0 {
         let args = "{\"threadId\":${jstr(s.ops[i].thread_id)},\"action\":\"unsettle\"}"
         let wire = t3_new_wire(mut s, T3WireKind.Unsettle)
         let _ = t3_call(mut s, wire, "t3_thread_organize", args, mut out)
     }
+    out
+}
+
+/// A thread is on its way to the user. Until they have it, its row says look but don't touch: a crash right
+/// here leaves something to inspect, and nothing that would stop the run.
+priv fn t3_net_hand_over(mut s: T3NetState, sid: str, thread_id: str, link: str) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    for i in 0..s.rows.len() {
+        if !(sid.len() > 0 && s.rows[i].sid == sid) && s.rows[i].thread_id != thread_id { continue }
+        s.rows[i].kind = T3RowKind.Uncertain
+        s.rows[i].thread_id = thread_id.clone()
+        s.rows[i].link = link.clone()
+    }
+    t3_touch_ledger(mut s, mut out)
     out
 }
 
