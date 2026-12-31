@@ -249,6 +249,8 @@ pub struct T3NetState {
     /// A code is being exchanged, so the server may have issued an access nobody has seen. Kept on disk with
     /// `revokes`: if Switchblade ends before the answer, the next start says where to look.
     pub unanswered: bool = false
+    /// An access may be left that is in no file, and the user hasn't seen that said. Keeps `unanswered` on disk.
+    pub untold: bool = false
     pub auth: Option<T3AuthFlow> = .None
     pub wires: Vec<T3Wire> = []
     pub events: Vec<T3Event> = []
