@@ -190,6 +190,14 @@ test "deep_link security policy is fail-closed across every built-in command and
         }
     }
 
+    // A web page must never start a T3 Code sign-in, stop its runs or revoke its credential.
+    for id in ["t3_connect", "t3_disconnect"] {
+        assert dl_parse("switchblade://command/$id") is .Err(DeepLinkError.Blocked { .. })
+        assert dl_parse("switchblade://command/${std.text.upper(id)}") is .Err
+    }
+    assert deep_link_action_policy(SystemAction.T3Connect) == DeepLinkPolicy.Deny
+    assert deep_link_action_policy(SystemAction.T3Disconnect) == DeepLinkPolicy.Deny
+
     // Representative safe background commands.
     assert deep_link_action_policy(SystemAction.WindowMaximize) == DeepLinkPolicy.RunBackground
     assert deep_link_action_policy(SystemAction.WindowLeftHalf) == DeepLinkPolicy.RunBackground
