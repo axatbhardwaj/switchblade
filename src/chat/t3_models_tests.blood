@@ -31,6 +31,11 @@ test "the shared picker lists each account's raw values as variants" {
 
 test "without a saved model the fastest known one runs at its lowest effort" {
     assert t3t_catalog().default_ref() == "claudeAgent/claude-haiku-5-5#low"
+    // Another account's Haiku isn't a stand-in for the preferred one. The first model that runs is.
+    let signed_out = t3t_catalog()
+    signed_out.entries.retain(|e: T3ModelEntry| -> bool { e.instance_id != "claudeAgent" })
+    assert signed_out.entries.any(|e: T3ModelEntry| -> bool { e.model_id == "claude-haiku-5-5" }) && signed_out.default_ref() == "codex/example-codex#low"
+    assert signed_out.selection_json(signed_out.default_ref()) == .Some("{\"instanceId\":\"codex\",\"model\":\"example-codex\",\"options\":{\"reasoningEffort\":\"low\"}}")
     let other = t3t_catalog()
     other.entries.retain(|e: T3ModelEntry| -> bool { e.model_id != "claude-haiku-5-5" })
     assert other.default_ref() == "codex/example-codex#low"
