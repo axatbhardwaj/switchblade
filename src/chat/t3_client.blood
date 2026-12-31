@@ -96,6 +96,7 @@ pub struct T3Op {
     pub tries: u64 = 0
     pub note: str = ""
     pub scan: T3Scan = T3Scan {}
+    pub end: T3End = T3End.NotSent
     /// The operation is over; drop it from its table.
     pub done: bool = false
 }
@@ -148,6 +149,8 @@ pub enum T3RevokeEnd {
     Queued,
     /// There was no readable credential left to revoke.
     Missing,
+    /// Only a first sign-in was running, and the browser hadn't approved it.
+    Cancelled,
 }
 
 pub enum T3Effect {
@@ -195,6 +198,9 @@ pub struct T3NetState {
     pub rows: Vec<T3Row> = []
     /// The ledger on disk couldn't be read. Nothing may start until it can, or its threads would be forgotten.
     pub ledger_blocked: bool = false
+    /// The revoke queue or the sign-in file holds something that wasn't loaded. It is never replaced or removed.
+    pub revokes_blocked: bool = false
+    pub grant_blocked: bool = false
     /// `rows` holds a change that isn't on disk yet. No launch or send leaves while it is set.
     pub ledger_dirty: bool = false
     /// `revokes` holds a change that isn't on disk yet, so the stored grant must stay.
@@ -516,7 +522,7 @@ priv fn t3_fail_unsent(mut s: T3NetState, msg: str) {
 priv fn t3_net_tick(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
     if (s.conn is T3Conn.Ready || s.conn is T3Conn.Offline) && !s.grant.is_live(now.s) { t3_auth_lost(mut s, mut out) }
-    if s.sweep_due_ns > 0 && now.ns >= s.sweep_due_ns && s.conn is T3Conn.Ready { t3_sweep(mut s) }
+    if s.sweep_due_ns > 0 && now.ns >= s.sweep_due_ns && s.conn is T3Conn.Ready { t3_sweep(mut s, mut out) }
     t3_drive_all(mut s, now, mut out)
     t3_continue_disconnect(mut s, now, mut out)
     out
