@@ -34,6 +34,9 @@ pub struct T3HostState {
     pub leftovers: bool = false
     /// The folder was replaced while running. Only a restart can sort that out.
     pub replaced: bool = false
+    /// Messages the user has to act on and hasn't seen yet, and since when the one on screen is up.
+    pub unseen: Vec<str> = []
+    pub shown_ns: u64 = 0
 }
 
 priv const T3_REVOKE_RETRY_NS: u64 = 60_000_000_000
@@ -173,6 +176,7 @@ priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     let effs = t3_net_tick(mut st.live.http.t3, clock)
     app_t3_run_effects(mut st, host, move effs, clock)
     app_t3_flush(mut st, host, now_ns)
+    app_t3_show_unseen(mut st, host, now_ns)
     app_t3_pump_held(mut st, host, now_ns)
     app_ai_sync_labels(mut st)
 }
@@ -196,18 +200,12 @@ priv fn app_t3_shutdown(mut st: LauncherState, host: HostHandle) needs { Http, T
 priv fn app_t3_next_wait_ms(st: LauncherState, now_ns: u64) -> u64 {
     if !(st.live.t3.request is T3Request.None) || st.live.t3.probe || st.live.http.t3.events.len() > 0 { return 1 }
     let wait = t3_net_next_wait_ms(st.live.http.t3, now_ns)
+    if st.live.t3.shown_ns > 0 { wait = std.num.min(wait, occ_due_ms(st.live.t3.shown_ns + T3_SEEN_NS, now_ns)) }
     if !app_t3_owns(st) && !st.live.t3.replaced && (app_t3_on(st) || st.live.t3.leftovers) { wait = std.num.min(wait, occ_due_ms(st.live.t3.claim_due_ns, now_ns)) }
     if app_t3_revokes_due(st) { std.num.min(wait, occ_due_ms(st.live.t3.revoke_retry_ns, now_ns)) } else { wait }
 }
 
 // --- Client events ---
-
-/// Say `msg` in the footer. The footer cuts long text and is gone with the panel, so anything the user has to
-/// act on, or would miss, is also a desktop notification.
-priv fn app_t3_tell(mut st: LauncherState, host: HostHandle, msg: str, must_act: bool, now_ns: u64) needs { Notify } {
-    app_set_toast(mut st, msg, now_ns)
-    if st.is_live() && (must_act || !st.visible) { let _ = host_notify_timer(host, "Switchblade", msg) }
-}
 
 priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
     let events = std.mem.take(mut st.live.http.t3.events)
