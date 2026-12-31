@@ -180,7 +180,8 @@ pub enum T3Event {
     Connected,
     ConnectFailed { msg: str },
     Disconnected { end: T3RevokeEnd },
-    Notice { msg: str },
+    /// `act`: the user has to do something about it.
+    Notice { msg: str, act: bool },
 }
 
 pub struct T3AuthFlow {
@@ -195,6 +196,8 @@ pub struct T3NetState {
     pub grant: T3Grant = T3Grant {}
     pub session: T3Session = T3Session {}
     pub session_seq: u64 = 0
+    /// When to set the session up again after its request couldn't leave.
+    pub session_retry_ns: u64 = 0
     pub catalog: T3Catalog = T3Catalog {}
     pub saved_model: str = ""
     /// The saved model the last finished search was for, and the one a running search is for.
@@ -212,6 +215,8 @@ pub struct T3NetState {
     pub ledger_dirty: bool = false
     /// `revokes` holds a change that isn't on disk yet, so the stored grant must stay.
     pub revokes_dirty: bool = false
+    /// The user was told about a revoke that is neither stored nor confirmed.
+    pub revoke_told: bool = false
     pub revokes: Vec<T3Revoke> = []
     pub auth: Option<T3AuthFlow> = .None
     pub wires: Vec<T3Wire> = []
