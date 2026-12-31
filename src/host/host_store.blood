@@ -200,9 +200,17 @@ priv fn load_override_store(home: str) -> OverrideStore needs { std.sys.Fs } {
     }
 }
 
-/// Persist `overrides.tsv`, refusing to overwrite when the last load failed.
+/// Persist `overrides.tsv`, refusing to overwrite when the last load failed. T3 Code's lines stay as they are
+/// on disk unless this launcher owns that state: another one may have connected since these were read.
 priv fn try_save_override_store(home: str, ov: OverrideStore) -> bool needs { Store } {
-    !ov.read_failed && host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(ov))
+    if ov.read_failed { return false }
+    let out = ov.clone()
+    if !ov.t3_owner && home.len() > 0 && Store.read_private_checked(host_config_path(home, "overrides.tsv")) is ConfigRead.Text { text } {
+        let disk = OverrideStore.decode_tsv(text)
+        out.t3_enabled = disk.t3_enabled
+        out.t3_model = disk.t3_model.clone()
+    }
+    host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(out))
 }
 
 priv fn save_override_store(home: str, ov: OverrideStore) needs { Store } {
