@@ -56,8 +56,8 @@ pub struct T3Item {
 pub struct T3Scan {
     pub active: bool = false
     pub before: Option<u64> = .None
-    /// An item of this run was seen, so an older run's item ends the scan.
-    pub seen: bool = false
+    /// Where this run's own prompt sits, once seen. Another run's item before it ends the scan.
+    pub prompt: Option<u64> = .None
     pub items: Vec<T3Item> = []
 }
 
@@ -87,7 +87,10 @@ pub struct T3Op {
     /// A lookup for it failed, so an empty one proves nothing.
     pub unsure: bool = false
     pub interrupted: bool = false
-    pub pill: bool = false
+    /// The approval pill on screen, or "".
+    pub pill: str = ""
+    /// Someone else runs things on this thread too, so it is never settled.
+    pub shared: bool = false
     pub wire: u64 = 0
     pub started_ns: u64 = 0
     pub approval_ns: u64 = 0
@@ -140,6 +143,8 @@ pub struct T3Wire {
     pub timeout_ms: u64 = T3_CALL_TIMEOUT_MS
     pub sent: bool = false
     pub retried: bool = false
+    /// The session it was sent in, counted by `session_seq`.
+    pub session: u64 = 0
 }
 
 /// What became of the credential on disconnect.
@@ -188,6 +193,7 @@ pub struct T3NetState {
     pub conn: T3Conn = T3Conn.Disconnected
     pub grant: T3Grant = T3Grant {}
     pub session: T3Session = T3Session {}
+    pub session_seq: u64 = 0
     pub catalog: T3Catalog = T3Catalog {}
     pub saved_model: str = ""
     /// The saved model the last finished search was for, and the one a running search is for.
@@ -274,8 +280,10 @@ priv fn t3_post_mcp(s: T3NetState, wire: T3Wire, body: str, mut out: Vec<T3Effec
 priv fn t3_ensure_session(mut s: T3NetState, mut out: Vec<T3Effect>) {
     if s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Init || w.kind is T3WireKind.Initialized }) { return () }
     s.session = T3Session {}
+    s.session_seq = s.session_seq + 1
     let wire = t3_new_wire(mut s, T3WireKind.Init)
     wire.sent = true
+    wire.session = s.session_seq
     t3_post_mcp(s, wire, t3_init_body(wire.id), mut out)
     s.wires.push(wire)
 }
@@ -287,6 +295,7 @@ priv fn t3_call(mut s: T3NetState, move wire: T3Wire, tool: str, args: str, mut 
     let id = wire.id
     if s.session.ready {
         wire.sent = true
+        wire.session = s.session_seq
         t3_post_mcp(s, wire, t3_call_body(id, tool, args), mut out)
         s.wires.push(wire)
     } else {
@@ -300,6 +309,7 @@ priv fn t3_flush_queued(mut s: T3NetState, mut out: Vec<T3Effect>) {
     for i in 0..s.wires.len() {
         if s.wires[i].sent { continue }
         s.wires[i].sent = true
+        s.wires[i].session = s.session_seq
         t3_post_mcp(s, s.wires[i], t3_call_body(s.wires[i].id, s.wires[i].tool, s.wires[i].args), mut out)
     }
 }
@@ -456,12 +466,13 @@ priv fn t3_on_mcp_reply(mut s: T3NetState, move wire: T3Wire, ev: HttpEvent, now
         }
         T3Reply.Data { .. } | T3Reply.Failure { .. } => t3_mark_ok(mut s, now)
         T3Reply.SessionLost => {
-            s.session = T3Session {}
+            // A late answer from an older session says nothing about the one set up since.
+            if wire.session == s.session_seq { s.session = T3Session {} }
             if t3_tool_is_idempotent(wire.tool) && !wire.retried {
                 wire.retried = true
                 wire.sent = false
                 s.wires.push(wire)
-                t3_ensure_session(mut s, mut out)
+                if s.session.ready { t3_flush_queued(mut s, mut out) } else { t3_ensure_session(mut s, mut out) }
                 return ()
             }
         }
