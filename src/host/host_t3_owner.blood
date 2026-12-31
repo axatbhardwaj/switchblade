@@ -11,7 +11,7 @@ priv const T3_CLAIM_RETRY_NS: u64 = 5_000_000_000
 priv const T3_OWNER_CHECK_NS: u64 = 200_000_000
 priv const T3_MSG_LOCKED: str = "T3 Code is in use by another Switchblade. Quit that one, then press ↵ to try again."
 priv const T3_MSG_FOLDER: str = "Switchblade's config folder can't hold private files, so T3 Code stays off. It has to be a real folder that you own."
-priv const T3_MSG_REPLACED: str = "Switchblade's config folder was replaced while it was running. Restart Switchblade to use T3 Code."
+priv const T3_MSG_REPLACED: str = "Restart Switchblade to use T3 Code. Its config folder was replaced while it was running."
 
 /// This launcher owns T3 Code's state and may read, change and use it. Otherwise `refusal` says why not.
 priv fn app_t3_owns(st: LauncherState) -> bool { st.live.t3.home.len() > 0 }
@@ -124,6 +124,12 @@ priv fn app_t3_watch_ownership(mut st: LauncherState, host: HostHandle, now_ns: 
     app_t3_tell(mut st, host, T3_MSG_REPLACED, true, now_ns)
 }
 
+/// What a blank chat says when this launcher can't use T3 Code, or "".
+priv fn app_t3_unusable(st: LauncherState) -> str {
+    if !st.is_live() || app_t3_owns(st) { "" } else if st.live.t3.refusal == T3_MSG_REPLACED { "The config folder was replaced. Restart Switchblade" }
+        else if st.live.t3.refusal == T3_MSG_LOCKED { "Another Switchblade is using it. Quit that one first" } else if st.live.t3.refusal.len() > 0 { "The config folder can’t hold private files" } else { "" }
+}
+
 /// Save the T3 Code lines of the settings. The owner does that in the folder it holds. A folder no launcher can
 /// hold has no owner to disturb. Everything else stays as it is.
 priv fn app_t3_save_lines(st: LauncherState) -> bool needs { Store } {
@@ -141,7 +147,7 @@ priv fn app_t3_switch_off_unowned(mut st: LauncherState, host: HostHandle, now_n
     let saved = app_t3_save_lines(st)
     st.live.t3.leftovers = true
     let back = if saved { "" } else { " It couldn't be saved either, so T3 Code may be back after a restart." }
-    app_t3_tell(mut st, host, "T3 Code is off here, but its files can't be used. The sign-in is still valid and runs may still be going. Revoke Switchblade in T3 Code → Settings → Sharing & access.$back", true, now_ns)
+    app_t3_tell(mut st, host, "Revoke Switchblade in T3 Code → Settings → Sharing & access. T3 Code is off here, but its files can't be used, so the sign-in is still valid and runs may still be going.$back", true, now_ns)
 }
 
 // --- Start ---
@@ -163,11 +169,8 @@ priv fn app_t3_load(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     let stored = app_t3_load_files(mut st)
     let clock = app_t3_clock(st, now_ns)
     if st.live.http.t3.unanswered {
-        // The last process ended before the server said what it issued. Say so once.
+        // The last process ended before the server said what it issued, or before the user saw it said.
         t3_note_unknown_access(mut st.live.http.t3)
-        let effs: Vec<T3Effect> = []
-        t3_exchange_over(mut st.live.http.t3, mut effs)
-        app_t3_run_effects(mut st, host, move effs, clock)
     }
     // Settings that couldn't be read don't mean T3 Code was switched off.
     if !app_t3_on(st) && !st.overrides.read_failed && stored is .Some(old) {
