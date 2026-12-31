@@ -90,12 +90,12 @@ priv fn t3_read_next(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
         t3_push_chat(mut s, op.sid, OcEvent.TextEnded { msg_id: op.run_id.clone(), ordinal: 0, text })
         t3_push_chat(mut s, op.sid, OcEvent.Idle)
     }
-    t3_rest(mut op, T3End.Answered)
+    t3_rest(mut op, T3Fate.Answered)
 }
 
 priv fn t3_read_failed(mut s: T3NetState, mut op: T3Op) {
     t3_fail(mut s, mut op, 0, "Couldn't read the full answer — press Ctrl+J to open it in T3 Code")
-    t3_rest(mut op, T3End.Unread)
+    t3_rest(mut op, T3Fate.Unread)
 }
 
 /// Where an item's text continues: `Ok(None)` when it's complete, `Err` when the server made no progress.
