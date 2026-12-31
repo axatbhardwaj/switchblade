@@ -2,6 +2,9 @@
 /// newest page first, then item by item where the server cut a long message off.
 namespace switchblade
 
+/// An item the server gave no position. It never marks a boundary.
+priv const T3_NO_POSITION: u64 = 0xffff_ffff_ffff_ffff
+
 priv fn t3_items(value: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     if json_get(value, "items") is .Some(std.json.Value.List { items }) { for i in 0..items.len() { out.push(items[i].clone()) } }
@@ -12,10 +15,18 @@ priv fn t3_items(value: std.json.Value) -> Vec<std.json.Value> {
 /// `hasMore` is ignored: on a backward read it describes newer items.
 priv fn t3_older_page(mut scan: T3Scan, value: std.json.Value, run_id: str) -> Result<Option<u64>, ()> {
     let items = t3_items(value)
-    for it in items { if json_str(it, "runId") == run_id { scan.seen = true } }
-    // Notices carry no run, so judge the page by its oldest item that has one.
-    let oldest = for it in items { if json_str(it, "runId").len() > 0 { break json_str(it, "runId") } } else { "" }
-    if scan.seen && oldest.len() > 0 && oldest != run_id { return .Ok(.None) }
+    // Runs can take turns on a thread, so only this run's own prompt marks where it began.
+    for it in items {
+        if json_str(it, "runId") != run_id || json_str(it, "type") != "user_message" { continue }
+        let at = json_u64(it, "position", T3_NO_POSITION)
+        scan.prompt = .Some(if scan.prompt is .Some(p) { std.num.min(p, at) } else { at })
+    }
+    if scan.prompt is .Some(began) {
+        for it in items {
+            let run = json_str(it, "runId")
+            if run.len() > 0 && run != run_id && json_u64(it, "position", T3_NO_POSITION) < began { return .Ok(.None) }
+        }
+    }
     let raw = json_num_text(value, "earlierPosition") ?? return .Ok(.None)
     let earlier = parse_u64(raw) ?? return .Err(())
     if scan.before is .Some(prev) && earlier >= prev { return .Err(()) }
@@ -36,11 +47,15 @@ priv fn t3_on_activity(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3C
             let kind = json_str(it, "type")
             if json_str(it, "runId") != op.run_id || json_str(it, "status") != "waiting" || (kind != "approval_request" && kind != "user_input_request") { continue }
             op.scan = T3Scan {}
+            let pill = if kind == "approval_request" { T3_PILL_APPROVAL } else { T3_PILL_INPUT }
             if !(op.phase is T3Phase.NeedsApproval) {
                 op.phase = T3Phase.NeedsApproval
                 op.approval_ns = now.ns
-                op.pill = true
-                t3_push_chat(mut s, op.sid, OcEvent.Tool { state: ToolState.NeedsApproval, call_id: "t3_approval:${op.run_id}", name: if kind == "approval_request" { T3_PILL_APPROVAL } else { T3_PILL_INPUT } })
+            }
+            // A second wait renames the pill that is up.
+            if op.pill != pill {
+                op.pill = pill.clone()
+                t3_push_chat(mut s, op.sid, OcEvent.Tool { state: ToolState.NeedsApproval, call_id: "t3_approval:${op.run_id}", name: pill })
             }
             return ()
         }
