@@ -4,9 +4,10 @@ namespace switchblade
 /// T3 Code lists this many runs at most. A full list may hide some.
 priv const T3_RUN_LIST: u64 = 50
 
-/// File a finished thread away, after one look at its runs. The user may have picked it up in T3 Code.
-priv fn t3_file_away(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
-    if op.sole {
+/// File a finished thread away, right after one look at its runs. The user may have picked it up in T3 Code. A
+/// look counts only in the step that brought it: held up for any reason, the thread is looked at again.
+priv fn t3_file_away(mut s: T3NetState, mut op: T3Op, now: T3Clock, mut out: Vec<T3Effect>) {
+    if op.sole_ns == now.ns && op.sole_ns > 0 && s.session.ready {
         t3_send(mut s, mut op, T3WireKind.Settle, "t3_thread_organize", "{\"threadId\":${jstr(op.thread_id)},\"action\":\"settle\"}", mut out)
     } else {
         t3_send(mut s, mut op, T3WireKind.Sole, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"view\":\"messages\",\"limit\":1,\"runLimit\":$T3_RUN_LIST,\"maxCharsPerItem\":$T3_MAX_CHARS}", mut out)
@@ -14,7 +15,7 @@ priv fn t3_file_away(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
 }
 
 /// Settle only a thread whose every run is ours. Any other is let go as it is.
-priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, mut out: Vec<T3Effect>) {
+priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock, mut out: Vec<T3Effect>) {
     let items = match (if reply is T3Reply.Data { value } { json_get(value, "recentRuns") } else { Option<std.json.Value>.None }) {
         .Some(std.json.Value.List { items }) => items
         _ => {
@@ -27,8 +28,9 @@ priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, mut out: Vec
     // As many runs as we started, our newest among them, and room for more that would have shown.
     let newest = false
     for i in 0..items.len() { if json_str(items[i], "runId") == op.run_id { newest = true } }
-    op.sole = newest && items.len() == op.runs && items.len() < T3_RUN_LIST
-    if !op.sole {
+    let sole = newest && items.len() == op.runs && items.len() < T3_RUN_LIST
+    op.sole_ns = if sole { now.ns } else { 0 }
+    if !sole {
         t3_drop_row(mut s, op.sid, "", mut out)
         op.done = true
     }
@@ -80,7 +82,14 @@ priv fn t3_on_lookup(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: 
 priv fn t3_on_find_run(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bool, now: T3Clock, mut out: Vec<T3Effect>) {
     let value = match reply {
         T3Reply.Data { value } => value
-        T3Reply.Failure { .. } => { t3_mark_uncertain(mut s, mut op, detached, mut out); return () }
+        T3Reply.Failure { .. } => {
+            if t3_thread_gone(reply) {
+                if op.phase is T3Phase.Stopping { t3_stopped(mut s, mut op, T3End.Stopped, mut out) } else { t3_fail(mut s, mut op, 0, "This question's thread was deleted in T3 Code") }
+                t3_drop_row(mut s, op.sid, "", mut out)
+                op.done = true
+            } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
+            return ()
+        }
         _ => {
             if t3_back_off(mut op, now) { return () }
             // The first run can still be proven once the server is back.
