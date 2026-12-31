@@ -56,34 +56,30 @@ priv fn t3_on_activity(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3C
 
 // --- Reading a finished answer ---
 
-priv fn t3_text_bytes(items: Vec<T3Item>) -> u64 {
-    let n: u64 = 0
-    for it in items { n = n + it.text.len() }
-    n
-}
-
 priv fn t3_read_next(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
     if op.scan.active {
         let before = if op.scan.before is .Some(p) { ",\"beforePosition\":$p" } else { "" }
         t3_send(mut s, mut op, T3WireKind.Messages, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"view\":\"messages\",\"limit\":50,\"maxCharsPerItem\":$T3_MAX_CHARS$before}", mut out)
         return ()
     }
-    if t3_text_bytes(op.scan.items) < CHAT_MAX_OUTPUT_BYTES {
-        for it in op.scan.items {
-            if it.next is .Some(offset) {
-                t3_send(mut s, mut op, T3WireKind.ItemText, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"itemId\":${jstr(it.id)},\"textOffset\":$offset,\"maxCharsPerItem\":$T3_MAX_CHARS}", mut out)
-                return ()
-            }
-        }
-    }
+    // Oldest first: finish each message before spending room on the next one.
+    let used: u64 = 0
     let parts: Vec<str> = []
-    for it in op.scan.items { if it.text.len() > 0 { parts.push(it.text.clone()) } }
+    for it in op.scan.items {
+        if used > CHAT_MAX_OUTPUT_BYTES { break () }
+        used = used + it.text.len()
+        if it.next is .Some(offset) && used <= CHAT_MAX_OUTPUT_BYTES {
+            t3_send(mut s, mut op, T3WireKind.ItemText, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"itemId\":${jstr(it.id)},\"textOffset\":$offset,\"maxCharsPerItem\":$T3_MAX_CHARS}", mut out)
+            return ()
+        }
+        if it.text.len() > 0 { parts.push(it.text.clone()) }
+    }
     let text = std.text.join(parts, "\n\n")
     if text.len() == 0 {
         t3_fail(mut s, mut op, 0, "T3 Code finished without a written answer — press Ctrl+J to open it")
     } else {
-        let cut = text[0..utf8_floor(text, CHAT_MAX_OUTPUT_BYTES)].clone()
-        t3_push_chat(mut s, op.sid, OcEvent.TextEnded { msg_id: op.run_id.clone(), ordinal: 0, text: cut })
+        // Chat cuts text over the limit and says so.
+        t3_push_chat(mut s, op.sid, OcEvent.TextEnded { msg_id: op.run_id.clone(), ordinal: 0, text })
         t3_push_chat(mut s, op.sid, OcEvent.Idle)
     }
     t3_rest(mut op)
