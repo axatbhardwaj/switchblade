@@ -403,7 +403,9 @@ priv fn app_t3_dispatch(mut st: LauncherState, host: HostHandle, sent: str, now_
         return ()
     }
     let clock = app_t3_clock(st, now_ns)
-    let ask = T3Ask { sid: ChatState.session_id(st.chat), title: app_chat_title_from(st.chat.turns), prompt: sent.clone() }
+    // Only the question that goes out names its thread. An earlier one in this chat may never have left.
+    let last: Vec<ChatTurn> = if st.chat.turns.len() > 0 { [st.chat.turns[st.chat.turns.len() - 1].clone()] } else { [] }
+    let ask = T3Ask { sid: ChatState.session_id(st.chat), title: app_chat_title_from(last), prompt: sent.clone() }
     let (ok, effs) = t3_net_ask(mut st.live.http.t3, ask, clock)
     if ok { app_t3_run_effects(mut st, host, move effs, clock) } else {
         t3_net_refused(mut st.live.http.t3, ChatState.session_id(st.chat))
