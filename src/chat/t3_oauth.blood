@@ -164,10 +164,11 @@ priv fn t3_grant_decode(raw: str) -> Option<T3Grant> {
     if ok { .Some(g) } else { .None }
 }
 
-priv fn t3_revokes_encode(items: Vec<T3Revoke>) -> str {
+/// `unanswered`: a code was sent for exchange, and its answer hasn't been seen.
+priv fn t3_revokes_encode(items: Vec<T3Revoke>, unanswered: bool) -> str {
     let parts: Vec<str> = []
     for r in items { parts.push("{\"client_id\":${jstr(r.client_id)},\"access_token\":${jstr(r.access_token)}}") }
-    "{\"revokes\":[${std.text.join(parts, ",")}]}\n"
+    "{\"revokes\":[${std.text.join(parts, ",")}]${if unanswered { ",\"unanswered\":true" } else { "" }}}\n"
 }
 
 /// Decode the revoke queue, or `None` when any part is damaged, so no credential is dropped unnoticed.
@@ -186,6 +187,8 @@ priv fn t3_revokes_decode(raw: str) -> Option<Vec<T3Revoke>> {
     }
     .Some(out)
 }
+
+priv fn t3_revokes_unanswered(raw: str) -> bool { json_parse(raw) is .Some(v) && json_bool(v, "unanswered", false) }
 
 pub fn T3RowKind.slug(k: T3RowKind) -> str {
     match k {
