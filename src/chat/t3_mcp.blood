@@ -33,6 +33,8 @@ pub enum T3Reply {
     Unauthorized,
     /// Nothing is listening, or the connection dropped. The request may still have run.
     Unreachable,
+    /// The request never left Switchblade, so it says nothing about the server.
+    NotSent,
     /// No usable answer. The request may still have run.
     Unknown { msg: str },
 }
@@ -120,6 +122,7 @@ priv fn t3_decode(ev: HttpEvent, id: u64) -> T3Reply {
     if ev.kind is HttpEventKind.Error {
         return match ev.meta {
             "network_error" | "no_curl" => T3Reply.Unreachable
+            "not_sent" => T3Reply.NotSent
             "timeout" => T3Reply.Unknown { msg: "T3 Code didn't answer in time" }
             _ => T3Reply.Unknown { msg: "T3 Code request failed" }
         }
