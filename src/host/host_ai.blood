@@ -52,8 +52,10 @@ priv fn app_ai_sync_server(mut st: LauncherState) {
     st.chat.server = t3_server_status(st.live.http.t3)
     st.chat.configured_model = st.overrides.t3_model.clone()
     if st.chat.picker.open {
+        // A fresh list can reorder the rows. The highlighted model stays the highlighted one.
+        let was = if st.chat.picker.sel < st.chat.picker.items.len() { st.chat.picker.items[st.chat.picker.sel].ref_str.clone() } else { "" }
         st.chat.picker.items = oc_build_model_choices(st.chat.server, st.chat.picker.query)
-        if st.chat.picker.sel >= st.chat.picker.items.len() { st.chat.picker.sel = 0 }
+        st.chat.picker.sel = for i in 0..st.chat.picker.items.len() { if st.chat.picker.items[i].ref_str == was { break i } } else { 0 }
     }
 }
 
