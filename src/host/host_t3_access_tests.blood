@@ -169,7 +169,12 @@ priv fn t3a_cut_story(tmp: str, again: bool, act: str, only: str, broken_disk: b
     if open && !told && !told_next { bad.push("$name: an access may exist and nobody says so") }
     if !open && told_next { bad.push("$name: warns about an access that doesn't exist") }
     if !issued && !broken_disk { bad.push("$name: the code was never exchanged") }
-    // Once is enough.
+    // Said until it was seen, and never again after that.
+    let unseen = t3w_open(home, false)
+    t3w_tick(mut unseen, 0)
+    if unseen.overlay.toast.contains("Sharing & access") != open { bad.push("$name: a quit before it was seen changes what is said") }
+    t3w_tick(mut unseen, 5_100)
+    app_t3_shutdown(mut unseen, host)
     let third = t3w_open(home, false)
     t3w_tick(mut third, 0)
     if third.overlay.toast.contains("Sharing & access") { bad.push("$name: says it again at every start") }
