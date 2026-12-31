@@ -8,10 +8,10 @@ enum T3Sit { LaunchUnsent, LaunchSent, LaunchLost, LaunchFound, Running, Scannin
 priv const T3X_SITS: Vec<T3Sit> = [T3Sit.LaunchUnsent, T3Sit.LaunchSent, T3Sit.LaunchLost, T3Sit.LaunchFound, T3Sit.Running, T3Sit.Scanning, T3Sit.Approval, T3Sit.Reading, T3Sit.SendUnsent, T3Sit.SendSent, T3Sit.StopUnacked, T3Sit.StopSendUnacked, T3Sit.StopAsked, T3Sit.StopConfirming, T3Sit.Answered, T3Sit.Unread, T3Sit.Stopped, T3Sit.Failed, T3Sit.NotSent, T3Sit.Uncertain, T3Sit.Recovering, T3Sit.SessionGone, T3Sit.Browsing, T3Sit.LaunchShared]
 
 @derive(Copy, Eq)
-enum T3In { Nothing, Refresh, DesktopRun, Ask, Stop, Detach, Dismiss, Release, Unsettle, Reread, Disconnect, Tick6, Tick21, Tick121, Tick601, Good, OtherRun, Vague, Refused, NoSession, NoAuth, Dropped, Outage, TimedOut, Garbage, NeverSent }
+enum T3In { Nothing, Refresh, DesktopRun, Ask, Stop, Detach, Dismiss, Release, Unsettle, Reread, Disconnect, Tick6, Tick21, Tick121, Tick601, Good, OtherRun, Vague, Refused, NoSession, NoAuth, Dropped, Outage, TimedOut, Garbage, NeverSent, Deleted }
 
-priv const T3X_INPUTS: Vec<T3In> = [T3In.Nothing, T3In.Refresh, T3In.DesktopRun, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Unsettle, T3In.Reread, T3In.Disconnect, T3In.Tick6, T3In.Tick21, T3In.Tick121, T3In.Tick601, T3In.Good, T3In.OtherRun, T3In.Vague, T3In.Refused, T3In.NoSession, T3In.NoAuth, T3In.Dropped, T3In.Outage, T3In.TimedOut, T3In.Garbage, T3In.NeverSent]
-priv const T3X_SECOND: Vec<T3In> = [T3In.Nothing, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Reread, T3In.Disconnect, T3In.Tick21, T3In.Good, T3In.Dropped, T3In.Outage, T3In.NoAuth, T3In.NoSession, T3In.DesktopRun, T3In.TimedOut, T3In.NeverSent]
+priv const T3X_INPUTS: Vec<T3In> = [T3In.Nothing, T3In.Refresh, T3In.DesktopRun, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Unsettle, T3In.Reread, T3In.Disconnect, T3In.Tick6, T3In.Tick21, T3In.Tick121, T3In.Tick601, T3In.Good, T3In.OtherRun, T3In.Vague, T3In.Refused, T3In.NoSession, T3In.NoAuth, T3In.Dropped, T3In.Outage, T3In.TimedOut, T3In.Garbage, T3In.NeverSent, T3In.Deleted]
+priv const T3X_SECOND: Vec<T3In> = [T3In.Nothing, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Reread, T3In.Disconnect, T3In.Tick21, T3In.Good, T3In.Dropped, T3In.Outage, T3In.NoAuth, T3In.NoSession, T3In.DesktopRun, T3In.TimedOut, T3In.NeverSent, T3In.Deleted]
 
 /// Which open request the server answers next.
 @derive(Copy, Eq)
@@ -42,12 +42,15 @@ struct T3Table {
     settles: u64 = 0
     /// The client just heard who else is on the thread. Only then may it file the thread away.
     looked: bool = false
+    /// The user deleted the thread, and whether the newest question ever became a run.
+    gone: bool = false
+    heard: bool = false
     order: T3Order = T3Order.Oldest
     turn: u64 = 0
     bad: Vec<str> = []
 }
 
-/// A situation for every phase and every end. A new one doesn't compile until it has a row here.
+/// A situation for every phase and every fate. A new one doesn't compile until it has a row here.
 priv fn t3x_phase_sit(p: T3Phase) -> T3Sit {
     match p {
         T3Phase.Launching => T3Sit.LaunchSent
@@ -60,13 +63,13 @@ priv fn t3x_phase_sit(p: T3Phase) -> T3Sit {
         T3Phase.Uncertain => T3Sit.Uncertain
     }
 }
-priv fn t3x_end_sit(e: T3End) -> T3Sit {
+priv fn t3x_fate_sit(e: T3Fate) -> T3Sit {
     match e {
-        T3End.Answered => T3Sit.Answered
-        T3End.Unread => T3Sit.Unread
-        T3End.Stopped => T3Sit.Stopped
-        T3End.Failed => T3Sit.Failed
-        T3End.NotSent => T3Sit.NotSent
+        T3Fate.NotRun => T3Sit.NotSent
+        T3Fate.Maybe => T3Sit.Uncertain
+        T3Fate.Unread => T3Sit.Unread
+        T3Fate.Answered => T3Sit.Answered
+        T3Fate.Ended => T3Sit.Stopped
     }
 }
 
@@ -109,6 +112,12 @@ priv fn t3x_sent(mut x: T3Table, effs: Vec<T3Effect>) {
 
 /// The server starts another run of ours.
 priv fn t3x_new_run(mut x: T3Table) {
+    x.heard = true
+    if x.gone {
+        // Only a launch gets here, and that makes a new thread.
+        x.gone = false
+        x.mine = 0
+    }
     x.mine = x.mine + 1
     x.run = "run-${x.mine}"
     x.started = true
@@ -116,10 +125,20 @@ priv fn t3x_new_run(mut x: T3Table) {
     x.stopped = false
 }
 
+priv const T3X_DELETED: str = "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"thread_not_found\",\"message\":\"synthetic\"}"
+
+priv fn t3x_is_about_thread(k: T3WireKind) -> bool {
+    match k {
+        T3WireKind.Send | T3WireKind.Wait | T3WireKind.Activity | T3WireKind.Messages | T3WireKind.ItemText | T3WireKind.FindRun | T3WireKind.Interrupt | T3WireKind.Sole | T3WireKind.Settle | T3WireKind.Unsettle => true
+        _ => false
+    }
+}
+
 /// What a healthy server answers to `w`.
 priv fn t3x_good(mut x: T3Table, w: T3Wire) -> HttpEvent {
     let ended = if x.stopped { "interrupted" } else { "completed" }
     for (id, session) in x.sessions { if id == w.id && session != x.live && !(w.kind is T3WireKind.Init) { return t3t_http(404, "{}", "") } }
+    if x.gone && t3x_is_about_thread(w.kind) { return t3t_result(w.id, T3X_DELETED) }
     let payload = match w.kind {
         T3WireKind.Init => {
             x.inits = x.inits + 1
@@ -141,7 +160,7 @@ priv fn t3x_good(mut x: T3Table, w: T3Wire) -> HttpEvent {
         T3WireKind.Activity => "{\"thread\":{\"pendingRequestCount\":0},\"items\":[]}"
         T3WireKind.Messages => "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"${x.run}\",\"position\":2,\"text\":\"ok\"}]}"
         T3WireKind.ItemText => "{\"items\":[{\"itemId\":\"item-1\",\"text\":\"ok\"}]}"
-        T3WireKind.Lookup => if x.mine == 0 { "{\"threads\":[]}" } else { "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}" }
+        T3WireKind.Lookup => if x.mine == 0 || x.gone { "{\"threads\":[]}" } else { "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}" }
         T3WireKind.FindRun | T3WireKind.Sole => {
             let runs: Vec<str> = []
             if x.desktop { runs.push("{\"runId\":\"run-7\",\"ordinal\":${x.mine + 1},\"status\":\"running\"}") }
@@ -229,6 +248,10 @@ priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
         T3In.Ask => {
             // A chat that let its thread go is replaced by one with a new id. The launcher table covers that.
             if x.released || (x.mine > 0 && x.s.ops.len() == 0) { return false }
+            // The launcher starts over on a new chat when this one can't go on.
+            if t3_net_is_spent(x.s, T3T_SID) { return false }
+            // Refused or not, a resting chat's newest question is this one now.
+            if t3_op_index(x.s, T3T_SID) is .Some(i) && x.s.ops[i].phase is T3Phase.Idle { x.heard = false }
             let (_, effs) = t3_net_ask(mut x.s, T3Ask { sid: T3T_SID, title: "Synthetic question", prompt: "And then?" }, at)
             t3x_sent(mut x, effs)
         }
@@ -268,8 +291,12 @@ priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
             if t3x_wire(x) is .None { return false }
             t3x_good_one(mut x)
         }
-        T3In.OtherRun | T3In.Vague | T3In.Refused | T3In.NoSession | T3In.NoAuth | T3In.Dropped | T3In.TimedOut | T3In.Garbage | T3In.NeverSent => {
+        T3In.OtherRun | T3In.Vague | T3In.Refused | T3In.NoSession | T3In.NoAuth | T3In.Dropped | T3In.TimedOut | T3In.Garbage | T3In.NeverSent | T3In.Deleted => {
             let w = t3x_wire(x) ?? return false
+            if input is T3In.Deleted {
+                if !t3x_is_about_thread(w.kind) { return false }
+                x.gone = true
+            }
             if input is T3In.NoSession { x.live = "gone" }
             if input is T3In.OtherRun && w.kind is T3WireKind.Sole { x.desktop = true }
             // A handshake is about no run at all.
@@ -286,6 +313,7 @@ priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
                 T3In.NoSession => t3t_http(404, "{}", "")
                 T3In.NoAuth => t3t_http(401, "{}", "")
                 T3In.Dropped => HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }
+                T3In.Deleted => t3t_result(w.id, T3X_DELETED)
                 T3In.NeverSent => HttpEvent { kind: HttpEventKind.Error, meta: "not_sent" }
                 T3In.TimedOut => HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
                 _ => t3t_http(200, "not json", "")
@@ -310,6 +338,7 @@ priv fn t3x_phase_name(p: T3Phase) -> str {
 }
 
 priv fn t3x_ask(mut x: T3Table) {
+    x.heard = false
     let effs = t3t_ask(mut x.s, "Why?", x.ms)
     t3x_sent(mut x, effs)
 }
@@ -471,5 +500,6 @@ priv fn t3x_in_name(v: T3In) -> str {
         T3In.TimedOut => "timed out"
         T3In.Garbage => "garbage"
         T3In.NeverSent => "never sent"
+        T3In.Deleted => "thread deleted"
     }
 }
