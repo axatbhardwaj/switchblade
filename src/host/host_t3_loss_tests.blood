@@ -38,69 +38,190 @@ priv fn t3l_at(home: str, stage: str, host: HostHandle, mut vs: LauncherViewStat
 
 priv fn t3l_revoked(token: str) -> bool needs { HttpSimControl } { HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/revoke") && r.body.contains("token=$token") }) }
 
-test "losing the folder or its lock at any stage ends T3 Code here and leaves no access behind" {
+/// Swaps the config folder right before the n-th time a file is touched, however soon that is.
+shareable service T3SwapControl {
+    fn arm(dir: str, gone: bool, n: u64)
+    /// Counts one touch. True when the folder has to go now.
+    fn touch() -> bool
+    fn plan() -> (str, bool)
+    fn done() -> bool
+}
+
+struct T3Swap {
+    dir: str = ""
+    gone: bool = false
+    left: u64 = 0
+    done: bool = false
+}
+
+priv layer T3SwapStore(): T3SwapControl {
+    let state: std.sync.Shared<std.sync.Mutex<T3Swap>> = std.sync.Shared.new_mutex<T3Swap>(T3Swap {})
+    fn arm(dir: str, gone: bool, n: u64) {
+        std.sync.Shared.with_mutex<T3Swap, ()>(state, { mut s: T3Swap => s = T3Swap { dir: dir.clone(), gone, left: n } })
+    }
+    fn touch() -> bool {
+        let now = false
+        std.sync.Shared.with_mutex<T3Swap, ()>(state, { mut s: T3Swap =>
+            if !s.done && s.dir.len() > 0 {
+                if s.left == 0 { s.done = true; now = true } else { s.left = s.left - 1 }
+            }
+        })
+        now
+    }
+    fn plan() -> (str, bool) {
+        let out = ("", false)
+        std.sync.Shared.with_mutex<T3Swap, ()>(state, { mut s: T3Swap => out = (s.dir.clone(), s.gone) })
+        out
+    }
+    fn done() -> bool {
+        let out = false
+        std.sync.Shared.with_mutex<T3Swap, ()>(state, { mut s: T3Swap => out = s.done })
+        out
+    }
+}
+
+/// What another launcher, connected in the folder that takes the old one's place, has in its settings.
+priv const T3L_OTHER: str = "T3\t1\nT3M\tcodex/example-codex#high\n"
+
+priv fn t3l_touch() needs { T3SwapControl, std.sys.Fs, switchblade_host.DesktopHost } {
+    if !T3SwapControl.touch() { return () }
+    let (dir, gone) = T3SwapControl.plan()
+    let ok = if gone { (try std.sys.Fs.remove_tree(dir)).is_ok() } else { (try std.sys.Fs.rename(dir, "$dir-moved")).is_ok() }
+    assert ok && store_write_private_live("$dir/overrides.tsv", T3L_OTHER)
+}
+
+priv layer StoreSwapping: Store needs { T3SwapControl, std.sys.Fs, switchblade_host.DesktopHost } {
+    fn write_config(home: str, name: str, text: str) -> bool {
+        t3l_touch()
+        let target = host_resolve_config_target(home, name) ?? return false
+        store_write_private_live(target, text)
+    }
+    fn read_config(home: str, name: str) -> ConfigRead {
+        t3l_touch()
+        host_read_config(home, name)
+    }
+    fn read_private(path: str) -> str {
+        t3l_touch()
+        if store_read_private_checked(path) is ConfigRead.Text { text } { text } else { "" }
+    }
+    fn read_private_checked(path: str) -> ConfigRead {
+        t3l_touch()
+        store_read_private_checked(path)
+    }
+    fn write_private(path: str, text: str) -> bool {
+        t3l_touch()
+        store_write_private_live(path, text)
+    }
+    fn unlink(path: str) {
+        t3l_touch()
+        let _ = switchblade_host.DesktopHost.unlink_file(std.bytes.of_str(path).view_of())
+    }
+}
+
+/// One story: at `stage` the folder goes away before the `n`-th touch of a file, while the user does `then` and
+/// the server answers `answer` to revokes. False when no file was touched that often.
+priv fn t3l_story(tmp: str, stage: str, gone: bool, then: str, answer: u16, n: u64, mut broken: Vec<str>) -> bool needs { AppServices, HttpSimControl, T3OAuthSimControl, T3SwapControl, switchblade_host.DesktopHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    HttpSimControl.reset()
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let home = resolve_store_home("/synthetic", tmp)
+    let signing_in = stage == "registering" || stage == "browser" || stage == "token"
+    T3SwapControl.arm("", false, 0)
+    if !signing_in {
+        let _ = t3w_home(tmp)
+        t3w_settings_on(home)
+    }
+    let st = t3l_at(home, stage, host, mut vs)
+    let dir = t3_config_dir(home)
+    let asked = t3h_asked("Why?")
+    let told = ""
+    T3SwapControl.arm(dir, gone, n)
+    // At this very moment the folder may go, and everything that was open is answered. No time passes.
+    if n == 0 { t3l_touch() }
+    if then == "ask" && !signing_in { app_chat_submit(mut st, host, "And then?", std.sys.Clock.now()) }
+    if then == "connect" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now()) }
+    if then == "disconnect" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now()) }
+    let issued = stage == "token"
+    if stage == "registering" { t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}") }
+    if stage == "token" { t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-late")) }
+    if stage == "launching" { t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK) }
+    told = "$told ${st.overlay.toast}"
+    t3h_auth_reply(mut st, mut vs, host, "/revoke", answer, "")
+    if !T3SwapControl.done() {
+        app_t3_shutdown(mut st, host)
+        return false
+    }
+    // Now time passes, the loss is noticed, and whatever is still open is answered.
+    for i in 0..4u64 {
+        t3w_tick(mut st, 1_000 + i * 300)
+        told = "$told ${st.overlay.toast} ${st.chat.error_msg}"
+        t3h_auth_reply(mut st, mut vs, host, "/revoke", answer, "")
+        told = "$told ${st.overlay.toast}"
+    }
+    let name = "$stage / ${if gone { "deleted" } else { "moved" }} at $n / $then / $answer"
+    if !(st.live.http.t3.conn is T3Conn.Disconnected) || st.live.http.t3.grant.is_set() || st.live.http.t3.auth is .Some { broken.push("$name: still signed in or signing in") }
+    if app_t3_owns(st) || !(told.contains("Restart Switchblade") || told.contains("T3 Code is off here")) { broken.push("$name: the loss wasn't noticed") }
+    // The folder that is there now belongs to someone else.
+    for f in T3H_FILES { if !(t3_read_file(home, f) is ConfigRead.Missing) { broken.push("$name: $f was written into the other folder") } }
+    if !(host_read_config(home, "overrides.tsv") is ConfigRead.Text { text } && text == T3L_OTHER) { broken.push("$name: the other launcher's settings changed") }
+    // Every token the server issued is in the folder that was held, or revoked, or the user knows where to look.
+    let old = "$STORE_DIR_PREFIX$dir-moved"
+    let tokens: Vec<str> = if issued { ["token-late"] } else if signing_in { [] } else { ["synthetic-token"] }
+    for token in tokens {
+        let stored = !gone && (t3h_file_has(old, T3_GRANT_FILE, token) || t3h_file_has(old, T3_REVOKE_FILE, token))
+        let revoked = answer == 200 && t3l_revoked(token)
+        if !stored && !revoked && !told.contains("Sharing & access") { broken.push("$name: $token is valid and nobody knows") }
+        // One that is stored stays good, unless the user wanted out.
+        let leaving = then == "disconnect" || stage == "cleaning up" || stage == "revoking"
+        if stored && !leaving && t3l_revoked(token) { broken.push("$name: $token was revoked although it is stored") }
+        if leaving && !signing_in && !t3l_revoked(token) && !told.contains("Sharing & access") { broken.push("$name: the disconnect never revoked") }
+    }
+    if HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/revoke") && !r.body.contains("token=synthetic-token") && !r.body.contains("token=token-late") }) { broken.push("$name: revoked nothing in particular") }
+    if t3h_asked("Why?") != asked { broken.push("$name: a question was asked again") }
+    if then == "disconnect" && st.overrides.t3_enabled { broken.push("$name: Disconnect left T3 Code on here") }
+    app_t3_shutdown(mut st, host)
+    true
+}
+
+test "whatever takes the folder's place is never touched, and no access is left behind unseen" {
+    if !Platform.detect().is_linux() { return () }
     provide { std.sys.Host, std.os.Libc, AppTest } {
-        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+        provide { switchblade_host.DesktopHost, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive, T3SwapStore } {
             let broken: Vec<str> = []
-            for stage in T3L_STAGES { for change in ["folder", "lock"] { for then in ["nothing", "connect", "disconnect"] { for answer in [200u16, 503] {
-                HttpSimControl.reset()
-                T3OAuthSimControl.set_callback(T3Callback.Pending)
-                let tmp = std.os.temp_dir("/tmp", "sb_t3_loss")?
-                let tmp_cleanup = tmp.clone()
-                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
-                let host = HostHandle { raw: 0 }
-                let vs = LauncherViewState.new()
-                let home = resolve_store_home("/synthetic", tmp)
-                let signing_in = stage == "registering" || stage == "browser" || stage == "token"
-                if !signing_in {
-                    let _ = t3w_home(tmp)
-                    t3w_settings_on(home)
-                }
-                let st = t3l_at(home, stage, host, mut vs)
-                let dir = t3_config_dir(home)
-                if change == "lock" { std.sys.Fs.remove("$dir/t3.lock")? } else {
-                    std.sys.Fs.rename(dir, "$dir-moved")?
-                    std.sys.Fs.make_dir_all(dir)?
-                }
-                // Another launcher owns what is there now, and is connected.
-                let other = "T3\t1\nT3M\tcodex/example-codex#high\n"
-                assert host_write_config_text(home, "overrides.tsv", other)
-                let grant = t3_read_file(home, T3_GRANT_FILE)
-                let ledger = t3_read_file(home, T3_LEDGER_FILE)
-                let asked = t3h_asked("Why?")
-                let name = "$stage / $change / $then / $answer"
-                let told = ""
-                t3w_tick(mut st, 1_000)
-                told = "$told ${st.overlay.toast}"
-                if stage == "browser" { T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "" }) }
-                if then == "connect" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now()) }
-                if then == "disconnect" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now()) }
-                t3w_tick(mut st, 1_300)
-                told = "$told ${st.overlay.toast}"
-                // Whatever was still open answers late.
-                for i in 0..3u64 {
-                    if stage == "registering" && i == 0 { t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}") }
-                    if stage == "token" && i == 0 { t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-late")) }
-                    t3h_auth_reply(mut st, mut vs, host, "/revoke", answer, "")
-                    t3w_tick(mut st, 1_600 + i * 300)
-                    told = "$told ${st.overlay.toast}"
-                }
-                if !(st.live.http.t3.conn is T3Conn.Disconnected) || st.live.http.t3.grant.is_set() || st.live.http.t3.auth is .Some { broken.push("$name: still signed in or signing in") }
-                if told.contains("Connected to T3 Code") || told.contains("Approve Switchblade") { broken.push("$name: the sign-in went on") }
-                if stage == "token" && !t3l_revoked("token-late") { broken.push("$name: the late token wasn't revoked") }
-                if stage == "browser" && HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/token") }) { broken.push("$name: a token was asked for") }
-                if (stage == "cleaning up" || stage == "revoking") && !t3l_revoked("synthetic-token") { broken.push("$name: the disconnect never revoked") }
-                if (stage == "token" || stage == "revoking") && answer == 503 && !told.contains("Sharing & access") { broken.push("$name: nothing said about the access left behind") }
-                if HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/revoke") && !r.body.contains("token=synthetic-token") && !r.body.contains("token=token-late") }) { broken.push("$name: revoked nothing in particular") }
-                if t3h_asked("Why?") != asked { broken.push("$name: a question was asked again") }
-                if t3_read_file(home, T3_GRANT_FILE) != grant || t3_read_file(home, T3_LEDGER_FILE) != ledger { broken.push("$name: a private file changed") }
-                if !(host_read_config(home, "overrides.tsv") is ConfigRead.Text { text } && text == other) { broken.push("$name: the other launcher's settings changed") }
-                if then == "disconnect" && st.overrides.t3_enabled { broken.push("$name: Disconnect left T3 Code on here") }
-                app_t3_shutdown(mut st, host)
-            } } } }
-            if broken.len() > 0 { let _ = std.os.eprint("${broken.len()} broken rules\n") ?? () }
-            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
-            assert broken.len() == 0
+            let ran: u64 = 0
+            provide { StoreSwapping } {
+                for stage in T3L_STAGES { for gone in [false, true] { for then in ["nothing", "connect", "disconnect", "ask"] { for answer in [200u16, 503] { for n in 0..40u64 {
+                    let tmp = std.os.temp_dir("/tmp", "sb_t3_loss")?
+                    let tmp_cleanup = tmp.clone()
+                    defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                    if !t3l_story(tmp, stage, gone, then, answer, n, mut broken) { break () }
+                    ran = ran + 1
+                } } } } }
+            }
+            if broken.len() > 0 { let _ = std.os.eprint("${broken.len()} broken rules in $ran stories\n") ?? () }
+            for i in 0..std.num.min(broken.len(), 200) { let _ = std.os.eprint("  ${broken[i]}\n") ?? () }
+            assert broken.len() == 0 && ran > 200
+        }
+    }
+}
+
+test "a new sign-in that couldn't be stored over an older one is revoked when the folder goes" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_older")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let home = t3w_home(tmp)
+            t3w_settings_on(home)
+            let st = t3w_open(home, false)
+            // The file still holds the last sign-in.
+            st.live.http.t3.grant.access_token = "token-newer"
+            let dir = t3_config_dir(home)
+            std.sys.Fs.rename(dir, "$dir-moved")?
+            t3w_tick(mut st, 1_000)
+            assert t3l_revoked("token-newer") && !t3l_revoked("synthetic-token")
+            app_t3_shutdown(mut st, HostHandle { raw: 0 })
         }
     }
 }
@@ -146,6 +267,24 @@ test "every way of saving settings keeps another launcher's T3 Code lines" {
             assert app_save_bindings(second) && t3w_on_disk(home).t3_enabled && t3w_on_disk(home).t3_model == "codex/example-codex#high"
             save_override_store(home, second.overrides)
             assert t3w_on_disk(home).t3_enabled && t3w_on_disk(home).t3_model == "codex/example-codex#high"
+            // Settings nobody can read are left alone.
+            let whole = std.sys.Fs.read(host_config_path(home, "overrides.tsv"))?
+            let bytes: Vec<u8> = [0xff, 0xfe, 0x0a]
+            std.sys.Fs.write(host_config_path(home, "overrides.tsv"), bytes)?
+            assert !save_override_bindings(home, second.overrides) && !try_save_override_store(home, second.overrides) && !save_t3_lines(home, second.overrides)
+            assert std.sys.Fs.read(host_config_path(home, "overrides.tsv"))?.len() == 3
+            std.sys.Fs.write(host_config_path(home, "overrides.tsv"), whole)?
+            // The same when a dotfiles tool keeps the settings elsewhere. The link stays, for the owner too.
+            let path = host_config_path(home, "overrides.tsv")
+            std.sys.Fs.rename(path, "$tmp/linked.tsv")?
+            std.sys.Fs.symlink("$tmp/linked.tsv", path)?
+            save_override_store(home, second.overrides)
+            assert app_save_bindings(second) && t3w_on_disk(home).t3_enabled
+            let owner = t3w_open(home, false)
+            owner.overrides.t3_model = "codex/example-codex#low"
+            assert app_t3_owns(owner) && app_t3_save_lines(owner) && t3w_on_disk(home).t3_model == "codex/example-codex#low"
+            assert std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink
+            app_t3_shutdown(mut owner, HostHandle { raw: 0 })
         }
         // Nothing else may write a launcher's own copy of the settings.
         for e in std.sys.Fs.list("src")? {
@@ -160,27 +299,26 @@ test "every way of saving settings keeps another launcher's T3 Code lines" {
     }
 }
 
-test "a config path too long for private files keeps T3 Code off instead of writing elsewhere" {
+test "private files are reached however long the path of their folder is" {
     provide { std.sys.Host, std.os.Libc, AppTest } {
         provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
-            for want in [900u64, 1_009] {
-                let tmp = std.os.temp_dir("/tmp", "sb_t3_long")?
-                let tmp_cleanup = tmp.clone()
-                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
-                let root = "$tmp/"
-                while root.len() < want - 7 { root = if root.len() % 100 == 0 { "$root/" } else { "${root}x" } }
-                let home = resolve_store_home("/synthetic", root)
-                let ok = want == 900
-                assert t3_prepare_dir(home) == ok
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_long")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let root = "$tmp/"
+            while root.len() < 1_002 { root = if root.len() % 100 == 0 { "$root/" } else { "${root}x" } }
+            let home = resolve_store_home("/synthetic", root)
+            assert t3_prepare_dir(home)
+            let st = t3w_open(home, false)
+            assert app_t3_claim(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
+            if Platform.detect().is_linux() {
                 for name in T3H_FILES {
-                    assert t3_write_file(home, name, "synthetic") == ok
-                    if ok { assert t3_read_file(home, name) is ConfigRead.Text { text } && text == "synthetic" }
+                    assert t3_write_file(st.live.t3.home, name, "synthetic")
+                    assert t3_read_file(home, name) is ConfigRead.Text { text } && text == "synthetic"
+                    assert t3_write_file(st.live.t3.home, name, "") && t3_read_file(home, name) is ConfigRead.Missing
                 }
-                if ok { for name in T3H_FILES { assert t3_write_file(home, name, "") } }
-                let st = t3w_open(home, true)
-                assert st.live.t3.owned == ok
-                app_t3_shutdown(mut st, HostHandle { raw: 0 })
             }
+            app_t3_shutdown(mut st, HostHandle { raw: 0 })
         }
     }
 }
@@ -202,6 +340,78 @@ test "a question that never left is no part of the next thread" {
                 app_t3_tick(mut st, host, std.sys.Clock.now())
                 assert t3t_bodies().any(|b: str| -> bool { b.contains("\"title\":\"New sentence\"") }) && !t3t_bodies().any(|b: str| -> bool { b.contains("Rejected sentence") })
             }
+        }
+    }
+}
+
+/// Answer the open sign-in requests whose address ends in `path`, even one that was cancelled.
+priv fn t3h_auth_reply(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, path: str, status: u16, body: str) needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ids: Vec<u64> = []
+    for r in HttpSimControl.requests() { if r.url.ends_with(path) { ids.push(r.req_id) } }
+    if ids.len() == 0 { return () }
+    // A sign-out can have two credentials to revoke. Of anything else only the newest is open.
+    let from = if path == "/revoke" { 0 } else { ids.len() - 1 }
+    for i in from..ids.len() { HttpSimControl.push_event(sim_http_resp(ids[i], status, body, 0), false) }
+    app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+    app_t3_tick(mut st, host, std.sys.Clock.now())
+}
+
+priv fn t3h_token(token: str) -> str { "{\"token_type\":\"Bearer\",\"access_token\":\"$token\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}" }
+
+test "Disconnect wins at every stage of a sign-in, and Connect starts it over cleanly" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+            let broken: Vec<str> = []
+            for start in ["first", "reconnect", "reconnect without a file"] { for stage in ["queued", "registering", "browser", "token"] { for act in ["disconnect", "connect"] {
+                HttpSimControl.reset()
+                T3OAuthSimControl.set_callback(T3Callback.Pending)
+                let tmp = std.os.temp_dir("/tmp", "sb_t3_stage")?
+                let tmp_cleanup = tmp.clone()
+                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, false)
+                st.home = resolve_store_home("/synthetic", tmp)
+                st.platform = Platform.Linux
+                st.visible = true
+                st.overrides.t3_enabled = start != "first"
+                assert t3_prepare_dir(st.home) && save_t3_lines(st.home, st.overrides)
+                if start == "reconnect" { assert t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(t3t_grant())) }
+                app_t3_init(mut st, host, std.sys.Clock.now())
+                if start != "first" { st.live.http.t3.conn = T3Conn.AuthRequired }
+                app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+                if stage != "queued" { app_t3_tick(mut st, host, std.sys.Clock.now()) }
+                if stage == "browser" || stage == "token" { t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}") }
+                if stage == "token" {
+                    T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "" })
+                    app_t3_tick(mut st, host, std.sys.Clock.now())
+                }
+                T3OAuthSimControl.set_callback(T3Callback.Pending)
+                app_run_system_action(mut st, mut vs, host, if act == "connect" { SystemAction.T3Connect } else { SystemAction.T3Disconnect }, std.sys.Clock.now())
+                app_t3_tick(mut st, host, std.sys.Clock.now())
+                let name = "$start / $stage / $act"
+                // Whatever the first try still had open answers late.
+                if stage == "token" { t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-late")) }
+                if st.live.http.t3.grant.access_token == "token-late" || t3h_file_has(st.home, T3_GRANT_FILE, "token-late") { broken.push("$name: a late reply signed in") }
+                let revoked = HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/revoke") && r.body.contains("token=token-late") })
+                if (stage == "token") != revoked { broken.push("$name: the late token wasn't revoked") }
+                if act == "disconnect" {
+                    t3h_auth_reply(mut st, mut vs, host, "/revoke", 200, "")
+                    app_t3_disown(mut st)
+                    if start == "first" && stage != "token" && st.overlay.toast != "T3 Code sign-in cancelled" { broken.push("$name: says ${st.overlay.toast}") }
+                    if st.overrides.t3_enabled || !(st.live.http.t3.conn is T3Conn.Disconnected) || st.live.http.t3.auth is .Some || st.live.http.t3.grant.is_set() { broken.push("$name: still signed in or signing in") }
+                    if !(t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Missing) { broken.push("$name: the sign-in is still stored") }
+                    continue
+                }
+                t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-again\"}")
+                T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code-2", iss: "" })
+                app_t3_tick(mut st, host, std.sys.Clock.now())
+                t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-again"))
+                if !(st.live.http.t3.conn is T3Conn.Ready) || !st.overrides.t3_enabled || !t3h_file_has(st.home, T3_GRANT_FILE, "token-again") || !t3h_file_has(st.home, T3_GRANT_FILE, "client-again") { broken.push("$name: the second sign-in didn't finish") }
+                app_t3_disown(mut st)
+            } } }
+            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
+            assert broken.len() == 0
         }
     }
 }
