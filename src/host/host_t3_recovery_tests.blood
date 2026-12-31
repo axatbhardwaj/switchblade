@@ -5,6 +5,7 @@ namespace switchblade
 /// Files can be read but never changed, like a read-only config folder.
 priv layer StoreReadOnly: Store {
     fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_config(home: str, name: str) -> ConfigRead { let _ = home; let _ = name; ConfigRead.Missing }
     fn read_private(path: str) -> str { let _ = path; "" }
     fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Text { text: "kept" } }
     fn write_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
@@ -140,6 +141,7 @@ test "a revoke that can't be queued keeps the saved sign-in and says what to do"
             let vs = LauncherViewState.new()
             let st = t3t_launcher(ViewMode.Root)
             st.home = resolve_store_home("/synthetic", tmp)
+            st.live.t3.home = st.home.clone()
             assert t3_prepare_dir(st.home) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(st.live.http.t3.grant))
             // A folder in the way makes the queue unwritable while the sign-in could still be deleted.
             std.sys.Fs.make_dir_all("${t3_file_path(st.home, T3_REVOKE_FILE)}/in-the-way")?
@@ -174,6 +176,7 @@ test "connecting again waits until the last sign-out's revoke is safely stored" 
             let vs = LauncherViewState.new()
             let st = t3t_launcher(ViewMode.Root)
             st.home = resolve_store_home("/synthetic", tmp)
+            st.live.t3.home = st.home.clone()
             assert app_t3_claim(mut st, host, std.sys.Clock.now()) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(st.live.http.t3.grant))
             defer app_t3_disown(mut st)
             std.sys.Fs.make_dir_all("${t3_file_path(st.home, T3_REVOKE_FILE)}/in-the-way")?
@@ -390,7 +393,7 @@ test "a revoke queue that can't be read is never overwritten" {
             st.home = resolve_store_home("/synthetic", tmp)
             st.platform = Platform.Linux
             st.overrides.t3_enabled = true
-            assert t3_prepare_dir(st.home) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(t3t_grant()))
+            assert t3_prepare_dir(st.home) && save_t3_lines(st.home, st.overrides) && t3_write_file(st.home, T3_GRANT_FILE, t3_grant_encode(t3t_grant()))
             assert t3_write_file(st.home, T3_REVOKE_FILE, "{\"revokes\":[{\"client_id\":\"client-old\",\"access")
             app_t3_init(mut st, host, std.sys.Clock.now())
             st.live.http.t3.conn = T3Conn.Offline
