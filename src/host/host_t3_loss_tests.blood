@@ -177,7 +177,7 @@ priv fn t3l_story(tmp: str, stage: str, gone: bool, then: str, answer: u16, late
         if !stored && !revoked && !told.contains("Sharing & access") { broken.push("$name: $token is valid and nobody knows") }
         // One that is stored stays good, unless the user wanted out.
         let leaving = then == "disconnect" || stage == "cleaning up" || stage == "revoking"
-        if stored && !leaving && t3l_revoked(token) { broken.push("$name: $token was revoked although it is stored") }
+        if !gone && t3h_file_has(old, T3_GRANT_FILE, token) && !leaving && t3l_revoked(token) { broken.push("$name: $token was revoked although it is stored") }
         if leaving && !signing_in && !t3l_revoked(token) && !told.contains("Sharing & access") { broken.push("$name: the disconnect never revoked") }
     }
     if HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/revoke") && !r.body.contains("token=synthetic-token") && !r.body.contains("token=token-late") }) { broken.push("$name: revoked nothing in particular") }
