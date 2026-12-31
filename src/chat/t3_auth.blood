@@ -87,16 +87,10 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
             if reply is T3Reply.Data { value } {
                 match t3_grant_from_token(value, auth.client_id, auth.grant_id, now.s) {
                     .Ok(grant) => {
-                        s.auth = .None
-                        s.grant = grant
-                        s.session = T3Session {}
-                        s.catalog = T3Catalog {}
-                        s.last_ok_ns = std.num.max(now.ns, 1)
-                        t3_set_conn(mut s, T3Conn.Ready)
-                        out.push(T3Effect.SaveGrant)
-                        s.events.push(T3Event.Connected)
-                        t3_refresh_catalog(mut s, "", mut out)
-                        t3_sweep(mut s, mut out)
+                        // The access it replaces may still be good. It is on the revoke list before its file goes.
+                        if s.grant.is_set() { t3_queue_revoke(mut s, s.grant.clone(), mut out) }
+                        s.fresh = .Some(grant)
+                        out.push(T3Effect.StoreFresh)
                     }
                     .Err(msg) => {
                         t3_net_connect_failed(mut s, msg)
@@ -120,13 +114,42 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
             s.revokes.retain(|r: T3Revoke| -> bool { r.client_id != client_id })
             t3_touch_revokes(mut s, mut out)
             // The stored grant may have been kept as this revoke's only copy.
-            if !s.grant.is_set() { out.push(T3Effect.SaveGrant) }
+            if !s.grant.is_set() { out.push(T3Effect.DropGrant) }
         } else if s.revokes_dirty && !s.revoke_told {
             s.revoke_told = true
             s.events.push(T3Event.Notice { msg: "An access to T3 Code couldn't be revoked or noted down for later. Revoke Switchblade in T3 Code → Settings → Sharing & access", act: true })
         }
         _ => ()
     }
+}
+
+/// The launcher tried to store `fresh`. Stored, it is the sign-in from here on, and the one before is revoked. A
+/// sign-in that can't be stored would outlive the next quit with nobody to revoke it, so it is given back now.
+priv fn t3_net_on_stored(mut s: T3NetState, ok: bool, now: T3Clock) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    let fresh = (s.fresh ?? return out).clone()
+    s.fresh = .None
+    if !ok {
+        // The one before stays the stored one.
+        let kept = s.grant.access_token.clone()
+        s.revokes.retain(|r: T3Revoke| -> bool { r.access_token != kept })
+        t3_net_connect_failed(mut s, "Couldn't store the T3 Code sign-in")
+        s.events.push(T3Event.Notice { msg: "Couldn't store the sign-in in Switchblade's config folder, so it was given back. If it is still listed in T3 Code → Settings → Sharing & access, revoke it there", act: true })
+        t3_queue_revoke(mut s, fresh, mut out)
+        t3_retry_revokes(mut s, mut out)
+        return out
+    }
+    s.auth = .None
+    s.grant = fresh
+    s.session = T3Session {}
+    s.catalog = T3Catalog {}
+    s.last_ok_ns = std.num.max(now.ns, 1)
+    t3_set_conn(mut s, T3Conn.Ready)
+    s.events.push(T3Event.Connected)
+    t3_retry_revokes(mut s, mut out)
+    t3_refresh_catalog(mut s, "", mut out)
+    t3_sweep(mut s, mut out)
+    out
 }
 
 /// The server may have issued a token in an answer nobody could read.
@@ -243,7 +266,7 @@ priv fn t3_finish_disconnect(mut s: T3NetState, end: T3RevokeEnd, mut out: Vec<T
     s.catalog = T3Catalog {}
     s.last_ok_ns = 0
     s.sweep_due_ns = 0
-    out.push(T3Effect.SaveGrant)
+    out.push(T3Effect.DropGrant)
     t3_set_conn(mut s, T3Conn.Disconnected)
     s.events.push(T3Event.Disconnected { end })
 }
