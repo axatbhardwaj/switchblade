@@ -2,11 +2,19 @@
 /// queue, the ledger sweep, and the calls the launcher makes on a conversation.
 namespace switchblade
 
-/// Forget a sign-in in progress. Its replies belong to its own port and grant, so none may land later.
+/// Forget a sign-in in progress. Its replies belong to its own port and grant, so none may sign in later. A
+/// token the server is just issuing is still waited for, because it has to be revoked.
 priv fn t3_abandon_sign_in(mut s: T3NetState, mut out: Vec<T3Effect>) {
+    let client_id = if s.auth is .Some(a) { a.client_id.clone() } else { "" }
     s.auth = .None
     let stale: Vec<u64> = []
-    for w in s.wires { if w.kind is T3WireKind.Register || w.kind is T3WireKind.Token { stale.push(w.id) } }
+    for i in 0..s.wires.len() {
+        if s.wires[i].kind is T3WireKind.Register { stale.push(s.wires[i].id) }
+        if s.wires[i].kind is T3WireKind.Token {
+            s.wires[i].kind = T3WireKind.StrayToken
+            s.wires[i].sid = client_id.clone()
+        }
+    }
     for id in stale { t3_drop_wire(mut s, id, mut out) }
 }
 
@@ -88,9 +96,19 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
                         t3_refresh_catalog(mut s, "", mut out)
                         t3_sweep(mut s, mut out)
                     }
-                    .Err(msg) => t3_net_connect_failed(mut s, msg)
+                    .Err(msg) => {
+                        t3_revoke_issued(mut s, auth.client_id, value, mut out)
+                        t3_net_connect_failed(mut s, msg)
+                    }
                 }
             } else { t3_net_connect_failed(mut s, "T3 Code didn't complete the sign-in") }
+        }
+        T3WireKind.StrayToken => {
+            // `sid` carries the client id the sign-in had registered.
+            if reply is T3Reply.Data { value } { t3_revoke_issued(mut s, wire.sid, value, mut out) }
+            else if !(ev.kind is HttpEventKind.Response) || ev.status >= 500 {
+                s.events.push(T3Event.Notice { msg: "A cut-off sign-in may have left an access behind. Check T3 Code → Settings → Sharing & access" })
+            }
         }
         T3WireKind.Revoke => t3_finish_disconnect(mut s, if ev.kind is HttpEventKind.Response && ev.status == 200 { T3RevokeEnd.Revoked } else { T3RevokeEnd.Queued }, mut out)
         T3WireKind.RevokeQueued => if ev.kind is HttpEventKind.Response && ev.status == 200 {
@@ -103,6 +121,14 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
         }
         _ => ()
     }
+}
+
+/// Revoke a token the server issued and Switchblade won't use.
+priv fn t3_revoke_issued(mut s: T3NetState, client_id: str, value: std.json.Value, mut out: Vec<T3Effect>) {
+    let token = json_str(value, "access_token")
+    if !t3_secret_ok(token) || !t3_secret_ok(client_id) { return () }
+    t3_queue_revoke(mut s, T3Grant { client_id: client_id.clone(), access_token: token }, mut out)
+    t3_retry_revokes(mut s, mut out)
 }
 
 priv fn t3_touch_revokes(mut s: T3NetState, mut out: Vec<T3Effect>) {
@@ -130,8 +156,8 @@ priv fn t3_retry_revokes(mut s: T3NetState, mut out: Vec<T3Effect>) {
 priv fn t3_net_disconnect(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
     if s.conn is T3Conn.Disconnecting { return out }
-    // A first sign-in the browser hasn't approved yet leaves nothing on the server to revoke.
-    let signing_in = (s.conn is T3Conn.Disconnected || (s.auth is .Some(a) && !a.reconnect)) && !s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Token })
+    // A first sign-in leaves nothing to revoke here. A token on its way is caught when it arrives.
+    let signing_in = s.conn is T3Conn.Disconnected || (s.auth is .Some(a) && !a.reconnect)
     t3_abandon_sign_in(mut s, mut out)
     if !s.grant.is_set() {
         t3_finish_disconnect(mut s, if signing_in { T3RevokeEnd.Cancelled } else { T3RevokeEnd.Missing }, mut out)
