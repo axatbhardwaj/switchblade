@@ -178,5 +178,7 @@ priv fn t3_link_ok(link: str) -> bool {
         let b = tail.byte(i)
         if !(std.text.is_ascii_alnum(b) || b == '/' || b == '%' || b == '-' || b == '_' || b == '.' || b == '~' || b == ':') { return false }
     }
-    !tail.contains("..") && !tail.contains("//")
+    // Browsers read an encoded dot or slash like a plain one.
+    let low = std.text.ascii_lower_str(link)
+    !tail.contains("..") && !tail.contains("//") && !low.contains("%2e") && !low.contains("%2f") && !low.contains("%5c")
 }
