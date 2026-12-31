@@ -29,7 +29,9 @@ priv fn app_t3_on(st: LauncherState) -> bool { st.overrides.t3_enabled && st.pla
 /// Wall time for `now_ns`, measured from the last tick's anchor.
 priv fn app_t3_clock(st: LauncherState, now_ns: u64) -> T3Clock {
     let a = st.live.t3.anchor
-    T3Clock { ns: now_ns, s: a.s + (if now_ns > a.ns { (now_ns - a.ns) / 1_000_000_000 } else { 0 }).to_i64() }
+    // Time never runs backwards here, so a stale `now_ns` can't start a deadline in the past.
+    let ns = std.num.max(now_ns, a.ns)
+    T3Clock { ns, s: a.s + ((ns - a.ns) / 1_000_000_000).to_i64() }
 }
 
 priv fn app_t3_set_anchor(mut st: LauncherState, now_ns: u64) needs { std.sys.Clock } { st.live.t3.anchor = T3Clock { ns: now_ns, s: now_epoch_s() } }
@@ -48,29 +50,6 @@ priv fn app_t3_cancel_wire(mut http: HttpRouter, host: HostHandle, wire_id: u64)
 /// A request that never left reads like one the server refused, so the client doesn't go looking for it.
 priv fn t3_refused_event(msg: str) -> HttpEvent {
     HttpEvent { kind: HttpEventKind.Response, status: 400, body: occ_str_bytes("{\"error_description\":${jstr(msg)}}") }
-}
-
-priv fn app_t3_save_ledger(mut st: LauncherState) needs { Store } {
-    let saved = !st.live.http.t3.ledger_blocked && t3_write_file(st.home, T3_LEDGER_FILE, t3_ledger_encode(st.live.http.t3.rows))
-    st.live.http.t3.ledger_dirty = !saved
-}
-
-priv fn app_t3_save_revokes(mut st: LauncherState) needs { Store } {
-    let text = if st.live.http.t3.revokes.len() > 0 { t3_revokes_encode(st.live.http.t3.revokes) } else { "" }
-    st.live.http.t3.revokes_dirty = !t3_write_file(st.home, T3_REVOKE_FILE, text)
-}
-
-/// A credential still has to be revoked and isn't in the queue on disk.
-priv fn app_t3_revoke_unsaved(st: LauncherState) -> bool { st.live.http.t3.revokes_dirty && st.live.http.t3.revokes.len() > 0 }
-
-/// Store the grant, or remove it once nothing else needs it: until a revoke is safely queued, the stored
-/// grant is the only copy that can still be revoked.
-priv fn app_t3_save_grant(mut st: LauncherState) needs { Store } {
-    let set = st.live.http.t3.grant.is_set()
-    if !set && app_t3_revoke_unsaved(st) { return () }
-    if !t3_write_file(st.home, T3_GRANT_FILE, if set { t3_grant_encode(st.live.http.t3.grant) } else { "" }) {
-        st.live.http.t3.events.push(T3Event.Notice { msg: if set { "Couldn't save the T3 Code sign-in — it lasts until Switchblade quits" } else { "Couldn't remove the saved T3 Code sign-in" } })
-    }
 }
 
 priv fn app_t3_run_effects(mut st: LauncherState, host: HostHandle, move effs: Vec<T3Effect>, clock: T3Clock) needs { Http, Store } {
@@ -119,17 +98,8 @@ priv fn app_t3_init(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     app_t3_set_anchor(mut st, now_ns)
     st.live.http.t3.nonce = t3_random_id()
     st.live.http.t3.saved_model = st.overrides.t3_model.clone()
-    if t3_read_file(st.home, T3_REVOKE_FILE) is ConfigRead.Text { text } { st.live.http.t3.revokes = t3_revokes_decode(text) }
-    match t3_read_file(st.home, T3_LEDGER_FILE) {
-        ConfigRead.Missing => ()
-        ConfigRead.Failed => st.live.http.t3.ledger_blocked = true
-        ConfigRead.Text { text } => match t3_ledger_decode(text) {
-            .Some(rows) => st.live.http.t3.rows = rows
-            .None => st.live.http.t3.ledger_blocked = true
-        }
-    }
+    let stored = app_t3_load_files(mut st)
     app_ai_sync_command(mut st)
-    let stored = if t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Text { text } { t3_grant_decode(text) } else { Option<T3Grant>.None }
     let clock = app_t3_clock(st, now_ns)
     // Settings that couldn't be read don't mean T3 Code was switched off.
     if !app_t3_on(st) && !st.overrides.read_failed && stored is .Some(old) {
@@ -258,16 +228,15 @@ priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
                 app_t3_tell(mut st, host, msg, false, now_ns)
             }
             T3Event.Disconnected { end } => {
+                // A sign-in that never finished changed no setting.
+                let was_on = st.overrides.t3_enabled
                 st.overrides.t3_enabled = false
-                let saved = try_save_override_store(st.home, st.overrides)
+                let saved = !was_on || try_save_override_store(st.home, st.overrides)
                 app_ai_sync_command(mut st)
                 app_ai_reset_t3_chats(mut st)
-                let msg = if !saved { "Disconnected for now — this couldn't be saved, so T3 Code may be back after a restart. Revoke it in T3 Code → Settings → Sharing & access" } else { match end {
-                    T3RevokeEnd.Revoked => "Disconnected from T3 Code"
-                    T3RevokeEnd.Queued => if app_t3_revoke_unsaved(st) { "Disconnected locally — couldn't queue the revoke. Revoke it in T3 Code → Settings → Sharing & access" } else { "Disconnected locally — T3 Code was unreachable; revoke will retry automatically or revoke in T3 Code → Settings → Sharing & access" }
-                    T3RevokeEnd.Missing => "Disconnected locally — no saved sign-in to revoke. Check T3 Code → Settings → Sharing & access"
-                } }
-                app_t3_tell(mut st, host, msg, !saved || !(end is T3RevokeEnd.Revoked), now_ns)
+                let todo = app_t3_disconnect_notice(st, end, saved)
+                let done = if end is T3RevokeEnd.Cancelled && !was_on { "T3 Code sign-in cancelled" } else { "Disconnected from T3 Code" }
+                app_t3_tell(mut st, host, if todo.len() > 0 { todo } else { done }, todo.len() > 0, now_ns)
             }
             T3Event.Notice { msg } => app_t3_tell(mut st, host, msg, false, now_ns)
         }
@@ -319,13 +288,26 @@ priv fn t3_change_chat(mut chat: ChatState, change: T3ChatChange, now_ns: u64) {
 /// Change the conversation `sid` belongs to: the open chat, or the one set aside under an AI command
 /// result. A conversation that is gone gets nothing.
 priv fn app_t3_apply_chat(mut st: LauncherState, sid: str, change: T3ChatChange, now_ns: u64) {
+    let hint = app_t3_error_hint(st, sid)
     if st.chat.backend is AiBackend.T3Code && ChatState.session_id(st.chat) == sid {
         t3_change_chat(mut st.chat, change, now_ns)
+        st.chat.error_hint = hint
         ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
     } else if st.live.ai.stash is .Some(old) && old.backend is AiBackend.T3Code && ChatState.session_id(old) == sid {
         let chat = old.clone()
         t3_change_chat(mut chat, change, now_ns)
+        chat.error_hint = hint
         st.live.ai.stash = .Some(chat)
+    }
+}
+
+/// What Return does about a failed question, when that isn't asking again.
+priv fn app_t3_error_hint(st: LauncherState, sid: str) -> str {
+    if st.live.http.t3.conn is T3Conn.AuthRequired { return "" }
+    match t3_net_end(st.live.http.t3, sid) {
+        .Some(T3End.Unread) => "Press ↵ to read the answer again"
+        .Some(T3End.Answered) => "Press ${st.platform.mod_symbol()}J to open it in T3 Code"
+        _ => ""
     }
 }
 
@@ -387,6 +369,7 @@ priv fn app_t3_dispatch(mut st: LauncherState, host: HostHandle, sent: str, now_
     let ask = T3Ask { sid: ChatState.session_id(st.chat), title: app_chat_title_from(st.chat.turns), prompt: sent.clone() }
     let (ok, effs) = t3_net_ask(mut st.live.http.t3, ask, clock)
     if ok { app_t3_run_effects(mut st, host, move effs, clock) } else {
+        t3_net_refused(mut st.live.http.t3, ChatState.session_id(st.chat))
         st.chat.phase = ChatPhase.Failed
         st.chat.error_msg = if st.live.http.t3.ledger_blocked { "Couldn't read t3_threads.tsv in Switchblade's config folder, so nothing was sent" }
             else if std.text.char_count(sent) + std.text.char_count(T3_LAUNCH_NOTE) > T3_MESSAGE_MAX { "That question is too long for T3 Code" }
@@ -395,13 +378,36 @@ priv fn app_t3_dispatch(mut st: LauncherState, host: HostHandle, sent: str, now_
     }
 }
 
+/// Read a finished answer again without asking the question again.
+priv fn app_t3_reread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    let clock = app_t3_clock(st, now_ns)
+    let sid = ChatState.session_id(st.chat)
+    let effs = t3_net_reread(mut st.live.http.t3, sid, clock) ?? return ()
+    let _ = ChatState.retry_last_turn(mut st.chat, now_ns)
+    ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
+    st.dirty = true
+    app_t3_run_effects(mut st, host, move effs, clock)
+}
+
 /// Ask the newest question again: on the same thread when it still works, else on a new one.
 priv fn app_t3_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     let n = st.chat.turns.len()
     if n == 0 || ChatState.is_live(st.chat) { return () }
-    if st.is_live() && st.live.http.t3.conn is T3Conn.AuthRequired {
-        app_t3_connect(mut st, now_ns)
-        return ()
+    if st.is_live() {
+        match st.live.http.t3.conn {
+            // Return starts the sign-in, or starts it over when its browser tab is gone. The chat waits.
+            T3Conn.AuthRequired | T3Conn.Authorizing => { app_t3_connect(mut st, now_ns); return () }
+            T3Conn.Disconnecting | T3Conn.Disconnected => { app_set_toast(mut st, "T3 Code is disconnecting", now_ns); return () }
+            T3Conn.Ready | T3Conn.Offline => ()
+        }
+        match t3_net_end(st.live.http.t3, ChatState.session_id(st.chat)) {
+            .Some(T3End.Unread) => { app_t3_reread(mut st, host, now_ns); return () }
+            .Some(T3End.Answered) => {
+                app_set_toast(mut st, "T3 Code already answered this. Press ${st.platform.mod_symbol()}J to open it", now_ns)
+                return ()
+            }
+            _ => ()
+        }
     }
     // A turn that once carried highlighted text is retried without it.
     let ambient = st.chat.turns[n - 1].context_label.starts_with("Selection")
@@ -458,68 +464,5 @@ priv fn app_t3_dismiss_uncertain(mut st: LauncherState, host: HostHandle, now_ns
         t3_drop_row(mut st.live.http.t3, "", r.thread_id, mut effs)
         app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
         app_ai_sync_server(mut st)
-    }
-}
-
-/// The newest uncertain thread with a link, so a blank chat can still open it after a restart.
-priv fn t3_uncertain_row(rows: Vec<T3Row>) -> Option<T3Row> {
-    let i = rows.len()
-    while i > 0 {
-        i = i - 1
-        if rows[i].kind is T3RowKind.Uncertain && t3_link_ok(rows[i].link) { return .Some(rows[i].clone()) }
-    }
-    .None
-}
-
-/// Open in T3 Code: hand the thread to the user, by browser or by copied link. If neither works, keep it.
-priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
-    if !st.is_live() {
-        app_set_toast(mut st, "Opened in T3 Code", now_ns)
-        return ()
-    }
-    let clock = app_t3_clock(st, now_ns)
-    let sid = ChatState.session_id(st.chat)
-    let link = t3_net_link(st.live.http.t3, sid)
-    let old_row = if link.len() == 0 && st.chat.turns.len() == 0 { t3_uncertain_row(st.live.http.t3.rows) } else { Option<T3Row>.None }
-    if old_row is .Some(r) { link = r.link.clone() }
-    if !t3_link_ok(link) {
-        app_set_toast(mut st, if st.chat.turns.len() == 0 { "Send a message first to open in T3 Code" } else { "No T3 Code thread to open yet" }, now_ns)
-        return ()
-    }
-    // Let go on disk first: a thread still listed after the user took it over would be stopped on the next start.
-    let kept = st.live.http.t3.rows.clone()
-    let thread_id = if old_row is .Some(r) { r.thread_id.clone() } else { t3_net_thread(st.live.http.t3, sid) }
-    let effs: Vec<T3Effect> = []
-    t3_drop_row(mut st.live.http.t3, sid, thread_id, mut effs)
-    app_t3_run_effects(mut st, host, move effs, clock)
-    if st.live.http.t3.ledger_dirty {
-        st.live.http.t3.rows = kept
-        app_set_toast(mut st, "Couldn't update the T3 Code thread list, so nothing was opened", now_ns)
-        return ()
-    }
-    let unsettle = t3_net_unsettle(mut st.live.http.t3, sid)
-    app_t3_run_effects(mut st, host, move unsettle, clock)
-    let opened = open_url_opened(link)
-    if !opened && !host_write_clipboard_as(host, link, ClipboardWriteKind.Standard) {
-        st.live.http.t3.rows = kept
-        app_t3_save_ledger(mut st)
-        app_set_toast(mut st, "Couldn't open T3 Code or copy its link. Try again.", now_ns)
-        return ()
-    }
-    let waiting = st.chat.held_prompt.clone()
-    if old_row is .None {
-        let released = t3_net_release(mut st.live.http.t3, sid)
-        app_t3_run_effects(mut st, host, move released, clock)
-        app_chat_start_over(mut st, st.chat.gen)
-    }
-    app_ai_sync_server(mut st)
-    app_chat_clear_composer(mut st)
-    // A follow-up that never went out goes back to the composer.
-    if waiting.len() > 0 { app_set_query_plain(mut st, waiting) }
-    if opened {
-        st.panel.reset_to_root_on_show = waiting.len() == 0
-        app_hide(mut st, host)
-    } else {
-        app_set_toast(mut st, "Couldn't open a browser. Copied the T3 Code link.", now_ns)
     }
 }
