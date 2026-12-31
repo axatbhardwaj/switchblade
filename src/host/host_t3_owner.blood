@@ -167,7 +167,7 @@ priv fn app_t3_load(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
         // A disconnect couldn't queue this one's revoke. Queue it now, then the file can go.
         let effs: Vec<T3Effect> = []
         t3_queue_revoke(mut st.live.http.t3, old, mut effs)
-        effs.push(T3Effect.SaveGrant)
+        effs.push(T3Effect.DropGrant)
         app_t3_run_effects(mut st, host, move effs, clock)
     }
     if app_t3_on(st) {
