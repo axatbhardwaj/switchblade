@@ -13,6 +13,8 @@ priv const T3_REVOKE_FILE: str = "t3_pending_revoke.json"
 priv const T3_LEDGER_FILE: str = "t3_threads.tsv"
 /// A launch the server never saw may be forgotten after this long.
 priv const T3_PRUNE_AFTER_S: i64 = 300
+/// The end of year 9999. A later time in a stored file is damage.
+priv const T3_LAST_EPOCH_S: u64 = 253_402_300_799
 
 /// The stored credential. `grant_id` is random per connect, so work from an earlier grant is never mistaken for this one's.
 pub struct T3Grant {
@@ -217,7 +219,9 @@ priv fn t3_ledger_decode(raw: str) -> Option<Vec<T3Row>> {
         let c = std.text.split(line, "\t")
         if c.len() != 8 { return .None }
         let kind = t3_row_kind(c[1]) ?? return .None
-        let created_s = (parse_u64(c[7]) ?? return .None).to_i64()
+        let created = parse_u64(c[7]) ?? return .None
+        if created > T3_LAST_EPOCH_S { return .None }
+        let created_s = created.to_i64()
         if !t3_grant_id_ok(c[0]) || !t3_id_ok(c[2]) || !t3_blank_or_id(c[3]) || !t3_blank_or_id(c[4]) || !t3_blank_or_id(c[5]) { return .None }
         if c[6].len() > 0 && !t3_link_ok(c[6]) { return .None }
         if (kind is T3RowKind.Active || kind is T3RowKind.PendingSend) && c[3].len() == 0 { return .None }
