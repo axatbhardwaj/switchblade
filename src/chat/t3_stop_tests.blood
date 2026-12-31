@@ -149,7 +149,7 @@ test "two minutes without an answer, or ten waiting for approval, stops the run"
     let _ = t3t_answer(mut p, scan, "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-1\",\"status\":\"waiting\"}]}", 5_000)
     assert t3t_sends(t3_net_tick(mut p, t3t_at(604_000))).len() == 0
     let _ = t3t_call(t3_net_tick(mut p, t3t_at(605_000)), "t3_thread_interrupt")
-    assert p.ops[0].note.contains("10 minutes") && !p.ops[0].pill
+    assert p.ops[0].note.contains("10 minutes") && p.ops[0].pill == ""
 }
 
 test "a rejected sign-in keeps the ledger and asks to reconnect, also while stopping" {
@@ -274,9 +274,13 @@ test "disconnect stops its own run, revokes, then forgets the credential" {
 test "an offline disconnect queues the revoke and the next connect sends it first" {
     let s = t3t_ready()
     s.conn = T3Conn.Offline
+    s.session = T3Session {}
     s.rows = [t3t_row(T3RowKind.Active, T3T_GRANT_ID, "one", 10)]
-    let revoke = t3t_sends(t3_net_disconnect(mut s, t3t_at(0)))
-    assert revoke.len() == 1
+    // It looks once whether the server is back, then goes on without it.
+    let init = t3t_sends(t3_net_disconnect(mut s, t3t_at(0)))
+    assert init.len() == 1 && init[0].1.contains("\"initialize\"")
+    let revoke = t3t_sends(t3_net_on_http(mut s, init[0].0, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(5)))
+    assert revoke.len() == 1 && revoke[0].1.contains("token=synthetic-token")
     let effs = t3_net_on_http(mut s, revoke[0].0, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(10))
     assert effs.any(|e: T3Effect| -> bool { e is T3Effect.SaveRevokes }) && s.revokes.len() == 1 && s.revokes[0].access_token == "synthetic-token"
     assert !s.grant.is_set() && s.rows.len() == 1 && s.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { end } && end == T3RevokeEnd.Queued })
