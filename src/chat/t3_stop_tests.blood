@@ -17,15 +17,26 @@ test "a stop is run-scoped, confirmed by the server, and drops late text" {
     let s = t3t_ready()
     let chat = t3t_chat()
     let wait = t3t_running(mut s)
-    let (read, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
     let (intr, _) = t3t_call(t3t_stop(mut s, 50), "t3_thread_interrupt")
-    assert t3t_answer(mut s, read, "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"late\"}]}", 51).len() == 0
+    assert t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 51).len() == 0
     let (confirm, _) = t3t_call(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupt_requested\"}", 52), "t3_thread_wait")
     assert !t3t_has_stopped(s)
     let _ = t3t_answer(mut s, confirm, t3t_status("run-1", "interrupted"), 60)
     assert t3t_has_stopped(s) && s.ops[0].phase == T3Phase.Idle
     let _ = t3t_apply(mut s, mut chat, 60)
     assert ChatState.last_assistant_text(chat) == ""
+}
+
+test "stopping while the answer is read interrupts nothing, drops the late text and can read it again" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let wait = t3t_running(mut s)
+    let (read, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
+    assert t3t_sends(t3t_stop(mut s, 50)).len() == 0 && t3t_has_stopped(s) && t3_net_end(s, T3T_SID) == .Some(T3End.Unread)
+    assert t3t_answer(mut s, read, "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"late\"}]}", 51).len() == 0
+    let _ = t3t_apply(mut s, mut chat, 60)
+    assert ChatState.last_assistant_text(chat) == ""
+    let _ = t3t_call(t3_net_reread(mut s, T3T_SID, t3t_at(70)) ?? [], "t3_thread_read")
 }
 
 test "a run that already ended counts as stopped, even with a newer desktop run on the thread" {
@@ -442,4 +453,16 @@ test "an idle answer about some other run doesn't count as our stop" {
         let _ = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":$run,\"status\":\"no_active_run\"}", 1_010)
         assert t3t_has_stopped(s) == stopped && t3t_is_uncertain(s) == !stopped
     }
+}
+
+test "a found thread whose first run can't be proven stays inspectable after a restart" {
+    let s = t3t_ready()
+    let find = t3t_lost_launch(mut s)
+    let _ = t3t_answer(mut s, find, "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"running\"}]}", 40)
+    assert t3t_is_uncertain(s) && s.rows.len() == 1
+    let next = t3t_ready()
+    next.rows = t3_ledger_decode(t3_ledger_encode(s.rows)) ?? []
+    assert next.rows.len() == 1 && next.rows[0].kind == T3RowKind.Uncertain && t3_uncertain_row(next.rows) is .Some(r) && r.link == T3T_LINK
+    next.sweep_due_ns = 1
+    assert t3t_sends(t3_net_tick(mut next, t3t_at(1_000_000))).len() == 0 && next.rows.len() == 1
 }
