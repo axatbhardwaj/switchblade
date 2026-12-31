@@ -175,6 +175,46 @@ test "a folder or lock replaced while running ends ownership before the next wri
     }
 }
 
+test "a question typed after a long idle is checked against the folder before anything is written or sent" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, OneEventPanel(ui.HostEvent { kind: 7, a: KEY_RETURN.to_i32(), ..host_event_zero() }) } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            for swapped in [false, true] {
+                HttpSimControl.reset()
+                let tmp = std.os.temp_dir("/tmp", "sb_t3_idle")?
+                let tmp_cleanup = tmp.clone()
+                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                let home = t3w_home(tmp)
+                let st = t3w_open(home, true)
+                let dir = t3_config_dir(home)
+                if swapped {
+                    std.sys.Fs.rename(dir, "$dir-moved")?
+                    std.sys.Fs.make_dir_all(dir)?
+                }
+                // Connected and ready to send. Nothing ran since, however long that was.
+                let ready = t3t_ready()
+                st.live.http.t3.session = ready.session.clone()
+                st.live.http.t3.catalog = ready.catalog.clone()
+                st.live.http.t3.last_ok_ns = std.sys.Clock.now()
+                st.live.t3.claim_due_ns = 1
+                st.live.t3.anchor.s = 1_000
+                st.query = "Why?"
+                app_pump_frame(host, mut st, mut vs, 0, mut events, mut clip)
+                if swapped {
+                    assert t3t_bodies().len() == 0 && st.chat.error_msg.contains("Restart Switchblade") && t3_read_file(home, T3_LEDGER_FILE) is ConfigRead.Missing
+                } else {
+                    // The thread list gets today's time, not the one from before the idle.
+                    assert t3h_asked("Why?") == 1 && st.live.http.t3.rows.any(|x: T3Row| -> bool { x.request_id.len() > 0 && x.created_s > 1_700_000_000 && x.created_s != 1_800_000_000 })
+                }
+                app_t3_shutdown(mut st, host)
+            }
+        }
+    }
+}
+
 test "a revoke that is neither stored nor confirmed is said once" {
     provide { std.sys.Host, AppTest } {
         provide { HttpSimStore, Http.Sim, StoreReadOnly } {
