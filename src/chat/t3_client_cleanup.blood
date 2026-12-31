@@ -39,6 +39,18 @@ priv fn t3_on_sole(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock
 /// The user deleted the thread in T3 Code, and its runs with it.
 priv fn t3_thread_gone(reply: T3Reply) -> bool { reply is T3Reply.Failure { code, .. } && code == "thread_not_found" }
 
+/// The thread went away under a question. A stop has what it wanted. Anything else may have run before that, so
+/// nothing says it can simply be repeated.
+priv fn t3_on_deleted(mut s: T3NetState, mut op: T3Op, detached: bool, mut out: Vec<T3Effect>) {
+    if op.phase is T3Phase.Stopping && op.acked { t3_stopped(mut s, mut op, T3Fate.Ended, mut out) } else {
+        t3_resolve_pill(mut s, mut op)
+        op.phase = T3Phase.Uncertain
+        if !detached { s.events.push(T3Event.Uncertain { sid: op.sid.clone() }) }
+    }
+    t3_lose_thread(mut s, mut op, mut out)
+    if detached { op.done = true }
+}
+
 // --- Lost launches, stops ---
 
 /// No thread turned up. A user's stop or question ends here, and the row waits for a later sweep. Only
@@ -83,11 +95,7 @@ priv fn t3_on_find_run(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached
     let value = match reply {
         T3Reply.Data { value } => value
         T3Reply.Failure { .. } => {
-            if t3_thread_gone(reply) {
-                if op.phase is T3Phase.Stopping { t3_stopped(mut s, mut op, T3End.Stopped, mut out) } else { t3_fail(mut s, mut op, 0, "This question's thread was deleted in T3 Code") }
-                t3_drop_row(mut s, op.sid, "", mut out)
-                op.done = true
-            } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
+            if t3_thread_gone(reply) { t3_on_deleted(mut s, mut op, detached, mut out) } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
             return ()
         }
         _ => {
@@ -105,7 +113,7 @@ priv fn t3_on_find_run(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached
             if json_u64(run, "ordinal", 0) != 1 || !t3_id_ok(rid) { continue }
             op.run_id = rid
             t3_confirm(mut s, mut op, mut out)
-            if op.phase is T3Phase.Stopping && t3_is_terminal(json_str(run, "status")) { t3_stopped(mut s, mut op, t3_end_of(json_str(run, "status")), mut out) }
+            if op.phase is T3Phase.Stopping && t3_is_terminal(json_str(run, "status")) { t3_stopped(mut s, mut op, t3_fate_of(json_str(run, "status")), mut out) }
             return ()
         }
     }
@@ -118,16 +126,14 @@ priv fn t3_on_interrupt(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detache
             let status = json_str(value, "status")
             let mine = json_str(value, "threadId") == op.thread_id
             let same_run = json_str(value, "runId") == op.run_id
-            if mine && status == "no_active_run" && (same_run || json_str(value, "runId").len() == 0) { t3_stopped(mut s, mut op, T3End.Stopped, mut out) }
+            if mine && status == "no_active_run" && (same_run || json_str(value, "runId").len() == 0) { t3_stopped(mut s, mut op, T3Fate.Ended, mut out) }
             // A cancelled run may have been promoted into another one; the confirming wait tells.
             else if mine && same_run && (status == "interrupt_requested" || status == "cancelled") { op.interrupted = true }
-            else if mine && same_run && t3_is_terminal(status) { t3_stopped(mut s, mut op, t3_end_of(status), mut out) }
+            else if mine && same_run && t3_is_terminal(status) { t3_stopped(mut s, mut op, t3_fate_of(status), mut out) }
             else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         }
         T3Reply.Failure { .. } => if t3_thread_gone(reply) {
-            t3_stopped(mut s, mut op, T3End.Stopped, mut out)
-            t3_drop_row(mut s, op.sid, "", mut out)
-            if detached { op.done = true }
+            t3_on_deleted(mut s, mut op, detached, mut out)
         } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
         _ => if !t3_back_off(mut op, now) {
             if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, detached) } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
