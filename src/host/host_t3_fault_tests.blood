@@ -136,6 +136,7 @@ priv const T3H_OUTSIDE: Vec<(str, str)> = [
     ("host_write_clipboard_as", "Open in T3 Code releases the thread only when a browser or the clipboard took it"),
     ("host_notify_timer", "a warning about a leftover access stays until it was really on screen"),
     ("app_hide", "-"),
+    ("app_chat_new_thread", "-"),
     ("oca_ensure_dir_0700", "Disconnect tells the truth when the private folder can't be used"),
     ("std.sys.set_file_mode", "a start checks the private folder like Connect does"),
     ("std.sys.Fs.lock", "a second launcher leaves the first one's runs and files alone, and takes over once it is gone"),
