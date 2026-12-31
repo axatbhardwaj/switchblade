@@ -86,7 +86,7 @@ priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3
                         out.push(T3Effect.SaveGrant)
                         s.events.push(T3Event.Connected)
                         t3_refresh_catalog(mut s, "", mut out)
-                        t3_sweep(mut s)
+                        t3_sweep(mut s, mut out)
                     }
                     .Err(msg) => t3_net_connect_failed(mut s, msg)
                 }
@@ -130,19 +130,21 @@ priv fn t3_retry_revokes(mut s: T3NetState, mut out: Vec<T3Effect>) {
 priv fn t3_net_disconnect(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
     let out: Vec<T3Effect> = []
     if s.conn is T3Conn.Disconnecting { return out }
+    // A first sign-in the browser hasn't approved yet leaves nothing on the server to revoke.
+    let signing_in = (s.conn is T3Conn.Disconnected || (s.auth is .Some(a) && !a.reconnect)) && !s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Token })
     t3_abandon_sign_in(mut s, mut out)
     if !s.grant.is_set() {
-        t3_finish_disconnect(mut s, T3RevokeEnd.Missing, mut out)
+        t3_finish_disconnect(mut s, if signing_in { T3RevokeEnd.Cancelled } else { T3RevokeEnd.Missing }, mut out)
         return out
     }
     let reachable = s.conn is T3Conn.Ready
     s.disconnect_ns = now.ns
-    t3_set_conn(mut s, T3Conn.Disconnecting)
     let sids: Vec<str> = []
     for op in s.ops { sids.push(op.sid.clone()) }
     for sid in sids { t3_detach_op(mut s, sid, false, now, mut out) }
+    t3_set_conn(mut s, T3Conn.Disconnecting)
     if reachable {
-        t3_sweep(mut s)
+        t3_sweep(mut s, mut out)
         t3_drive_all(mut s, now, mut out)
     } else { t3_drop_contact(mut s, 0, "", mut out) }
     t3_continue_disconnect(mut s, now, mut out)
@@ -174,8 +176,9 @@ priv fn t3_finish_disconnect(mut s: T3NetState, end: T3RevokeEnd, mut out: Vec<T
 
 /// Take over the threads an earlier process, connection or conversation left behind. Only a confirmed run,
 /// or a launch this same grant can look up, is ever acted on.
-priv fn t3_sweep(mut s: T3NetState) {
+priv fn t3_sweep(mut s: T3NetState, mut out: Vec<T3Effect>) {
     s.sweep_due_ns = 0
+    let changed = false
     for i in 0..s.rows.len() {
         if s.rows[i].sid.len() > 0 { continue }
         let row = s.rows[i].clone()
@@ -187,6 +190,7 @@ priv fn t3_sweep(mut s: T3NetState) {
         }
         if !act {
             // Nothing can prove which run a lost follow-up or another grant's launch became.
+            if !(row.kind is T3RowKind.Uncertain) { changed = true }
             s.rows[i].kind = T3RowKind.Uncertain
             continue
         }
@@ -198,6 +202,10 @@ priv fn t3_sweep(mut s: T3NetState) {
             thread_id: row.thread_id.clone(), run_id: row.run_id.clone(), prev_run_id: row.prev_run_id.clone(), link: row.link.clone(),
             created_s: row.created_s, sent: true, acked: confirmed, lost: !confirmed,
         } })
+    }
+    if changed {
+        t3_touch_ledger(mut s, mut out)
+        s.events.push(T3Event.Status)
     }
 }
 
@@ -224,7 +232,7 @@ priv fn t3_net_ask(mut s: T3NetState, ask: T3Ask, now: T3Clock) -> (bool, Vec<T3
             }
             T3Op {
                 phase: T3Phase.Sending, op_gen: prev.op_gen + 1, is_send: true, sent: false, acked: false, interrupted: false,
-                prev_run_id: prev.run_id.clone(), run_id: "", note: "", ..prev
+                prev_run_id: prev.run_id.clone(), run_id: "", note: "", end: T3End.NotSent, ..prev
             }
         }
         .None => T3Op { sid: ask.sid.clone(), title: ask.title.clone(), grant_id: s.grant.grant_id.clone(), created_s: now.s }
@@ -234,6 +242,38 @@ priv fn t3_net_ask(mut s: T3NetState, ask: T3Ask, now: T3Clock) -> (bool, Vec<T3
     t3_drive(mut s, mut op, false, now, mut out)
     t3_put(mut s, op, false)
     (true, out)
+}
+
+/// Why the newest question on a resting thread ended, or `None` while one is running or none was asked.
+priv fn t3_net_end(s: T3NetState, sid: str) -> Option<T3End> {
+    let i = t3_op_index(s, sid) ?? return .None
+    if s.ops[i].phase is T3Phase.Idle { .Some(s.ops[i].end) } else { .None }
+}
+
+/// The newest question was refused before it became an operation, so the last run's end isn't about it.
+priv fn t3_net_refused(mut s: T3NetState, sid: str) {
+    if t3_op_index(s, sid) is .Some(i) && s.ops[i].phase is T3Phase.Idle { s.ops[i].end = T3End.NotSent }
+}
+
+/// The conversation's newest question never left Switchblade.
+priv fn t3_net_unsent(s: T3NetState, sid: str) -> bool {
+    let i = t3_op_index(s, sid) ?? return false
+    let waiting = !s.ops[i].sent && (s.ops[i].phase is T3Phase.Launching || s.ops[i].phase is T3Phase.Sending)
+    waiting || t3_net_end(s, sid) == .Some(T3End.NotSent)
+}
+
+/// Read a finished run's answer again. `None` when there is none to read, or no sign-in to read it with.
+priv fn t3_net_reread(mut s: T3NetState, sid: str, now: T3Clock) -> Option<Vec<T3Effect>> {
+    let conn_ok = s.conn is T3Conn.Ready || s.conn is T3Conn.Offline
+    if !conn_ok || !s.grant.is_live(now.s) || t3_net_end(s, sid) != .Some(T3End.Unread) { return .None }
+    let out: Vec<T3Effect> = []
+    let (op, detached) = t3_take(mut s, sid, 0) ?? return .None
+    op.phase = T3Phase.Reading
+    op.op_gen = op.op_gen + 1
+    op.scan = T3Scan { active: true }
+    t3_drive(mut s, mut op, detached, now, mut out)
+    t3_put(mut s, op, detached)
+    .Some(out)
 }
 
 priv fn t3_net_stop(mut s: T3NetState, sid: str, now: T3Clock) -> Vec<T3Effect> {
@@ -255,6 +295,12 @@ priv fn t3_detach_op(mut s: T3NetState, sid: str, dismiss: bool, now: T3Clock, m
         return ()
     }
     t3_begin_stop(mut s, mut op, "", now, mut out)
+    if op.phase is T3Phase.Idle && !op.done && !(s.conn is T3Conn.Ready || s.conn is T3Conn.Disconnecting) {
+        // Nothing runs there and there is no server to ask. The next sweep settles it.
+        t3_orphan_row(mut s.rows, op.sid)
+        s.sweep_due_ns = 1
+        return ()
+    }
     t3_drive(mut s, mut op, true, now, mut out)
     t3_put(mut s, op, true)
 }
