@@ -430,6 +430,11 @@ priv fn chat_picker_current(chat: ChatState) -> str {
 priv fn app_chat_picker_apply(mut st: LauncherState, host: HostHandle, choice: OcModelChoice, now_ns: u64) needs { Http, Store } {
     let picked = choice.ref_str.clone()
     if st.chat.backend is AiBackend.T3Code {
+        if picked.len() > 0 && !t3_model_ref_ok(picked) {
+            app_chat_picker_close(mut st)
+            app_set_toast(mut st, "That model's name can't be saved, so your choice wasn't changed", now_ns)
+            return ()
+        }
         st.overrides.t3_model = picked.clone()
         let saved = !st.is_live() || try_save_override_store(st.home, st.overrides)
         st.live.http.t3.saved_model = picked.clone()
