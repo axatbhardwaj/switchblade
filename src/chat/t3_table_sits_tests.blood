@@ -124,7 +124,7 @@ priv fn t3x_good(mut x: T3Table, w: T3Wire) -> HttpEvent {
             return t3t_http(200, "{\"jsonrpc\":\"2.0\",\"id\":${w.id},\"result\":{\"protocolVersion\":\"2025-06-18\"}}", "mcp-session-id=${x.live}\n")
         }
         T3WireKind.Initialized => return t3t_http(202, "", "")
-        T3WireKind.Register | T3WireKind.Token | T3WireKind.Revoke | T3WireKind.RevokeQueued => return t3t_http(200, "{}", "")
+        T3WireKind.Register | T3WireKind.Token | T3WireKind.StrayToken | T3WireKind.Revoke | T3WireKind.RevokeQueued => return t3t_http(200, "{}", "")
         T3WireKind.Catalog | T3WireKind.Search => T3T_CAPS
         T3WireKind.Launch => {
             t3x_new_run(mut x)
