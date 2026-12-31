@@ -248,3 +248,30 @@ test "a cut-off message whose rest is always empty ends with an error" {
     let _ = t3t_apply(mut s, mut chat, 80)
     assert steps == 2 && chat.phase == ChatPhase.Failed && t3_net_end(s, T3T_SID) == .Some(T3End.Unread)
 }
+
+test "a full or missing run list never proves a thread is only ours" {
+    for (count, listed, filed, kept) in [(49u64, true, true, 0u64), (50, true, false, 0), (1, false, false, 1)] {
+        let s = t3t_ready()
+        t3t_answered(mut s)
+        s.ops[0].runs = count
+        let (look, body) = t3t_call(t3_net_detach(mut s, T3T_SID, false, t3t_at(100)), "t3_thread_read")
+        assert body.contains("\"maxCharsPerItem\":20000")
+        let runs: Vec<str> = []
+        for i in 0..count { runs.push("{\"runId\":\"run-${i + 1}\",\"ordinal\":${i + 1},\"status\":\"completed\"}") }
+        let next = t3t_sends(t3t_answer(mut s, look, if listed { "{\"recentRuns\":[${std.text.join(runs, ",")}]}" } else { "{\"items\":[]}" }, 110))
+        // Without a list nothing is known, so the thread stays on ours for the next start.
+        assert (next.len() == 1) == filed && (filed || s.rows.len() == kept)
+    }
+}
+
+test "handing over brings a thread back from the settled list, also when its end is uncertain" {
+    for lost in [false, true] {
+        let s = t3t_ready()
+        if lost {
+            let wait = t3t_running(mut s)
+            let _ = t3t_answer(mut s, wait, t3t_status("run-7", "running"), 40)
+            assert s.ops[0].phase == T3Phase.Uncertain
+        } else { t3t_answered(mut s) }
+        assert t3t_call(t3_net_unsettle(mut s, T3T_SID), "t3_thread_organize").1.contains("\"action\":\"unsettle\"")
+    }
+}
