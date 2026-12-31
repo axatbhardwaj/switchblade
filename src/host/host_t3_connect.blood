@@ -29,6 +29,10 @@ priv fn app_t3_is_off(st: LauncherState) -> bool {
 priv fn app_t3_disconnect(mut st: LauncherState, now_ns: u64) {
     if app_t3_is_off(st) {
         app_set_toast(mut st, "T3 Code isn't connected", now_ns)
+    } else if st.live.t3.request is T3Request.Connect && !st.overrides.t3_enabled && st.live.http.t3.conn is T3Conn.Disconnected && st.live.http.t3.auth is .None {
+        // It hasn't begun, and what is stored may be another launcher's.
+        st.live.t3.request = T3Request.None
+        app_set_toast(mut st, "T3 Code sign-in cancelled", now_ns)
     } else if !st.is_live() {
         st.overrides.t3_enabled = false
         app_ai_reset_t3_chats(mut st)
@@ -43,6 +47,11 @@ priv fn app_t3_disconnect(mut st: LauncherState, now_ns: u64) {
 priv fn app_t3_start_connect(mut st: LauncherState, host: HostHandle, clock: T3Clock) needs { AppServices, std.sys.Fs } {
     if !app_t3_claim(mut st, host, clock.ns) {
         app_t3_tell(mut st, host, st.live.t3.refusal.clone(), true, clock.ns)
+        return ()
+    }
+    if app_t3_on(st) && st.live.http.t3.conn is T3Conn.Ready {
+        // The launcher that owned the state before left a good sign-in.
+        app_t3_tell(mut st, host, "T3 Code is already connected", false, clock.ns)
         return ()
     }
     let refusal = app_t3_connect_refusal(mut st)
