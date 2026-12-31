@@ -147,7 +147,7 @@ priv fn app_t3_switch_off_unowned(mut st: LauncherState, host: HostHandle, now_n
     let saved = app_t3_save_lines(st)
     st.live.t3.leftovers = true
     let back = if saved { "" } else { " It couldn't be saved either, so T3 Code may be back after a restart." }
-    app_t3_tell(mut st, host, "Revoke Switchblade in T3 Code → Settings → Sharing & access. T3 Code is off here, but its files can't be used, so the sign-in is still valid and runs may still be going.$back", true, now_ns)
+    app_t3_tell(mut st, host, "$T3_DO_REVOKE, under Settings → Sharing & access. T3 Code is off here, but its files can't be used, so the sign-in is still valid and runs may still be going.$back", true, now_ns)
 }
 
 // --- Start ---
