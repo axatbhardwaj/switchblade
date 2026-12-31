@@ -283,7 +283,7 @@ priv fn app_chat_leave_session(mut st: LauncherState, host: HostHandle, now_ns: 
     let sid = ChatState.session_id(st.chat)
     let had = st.chat.turns.len() > 0 || st.chat.session_created
     // A T3 Code thread is stopped by its own cleanup record, which outlives this chat.
-    if backend is AiBackend.OpenCode { app_chat_stop(mut st, host, now_ns) } else { app_t3_note_dropped(mut st, st.chat, false) }
+    if backend is AiBackend.OpenCode { app_chat_stop(mut st, host, now_ns) } else { app_t3_note_dropped(mut st, st.chat, !(st.visible && st.mode is ViewMode.Chat)) }
     if had { app_ai_drop_session(mut st, host, backend, sid, now_ns) }
     had
 }
@@ -578,7 +578,8 @@ priv fn app_chat_is_empty(st: LauncherState) -> bool {
 
 priv fn app_chat_check_idle_reset(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     let visibly_open: bool = st.visible && (st.mode is ViewMode.Chat)
-    let waiting = st.chat.held_prompt.len() > 0
+    // Text that never went out exists only here.
+    let waiting = app_t3_unsent_text(st, st.chat).len() > 0
     if (st.chat.session_created || app_ai_result_open(st)) && !ChatState.is_live(st.chat) && !waiting && !visibly_open && st.chat.last_activity_ns > 0
         && now_ns > st.chat.last_activity_ns + CHAT_IDLE_RESET_NS {
         if app_ai_result_open(st) {
