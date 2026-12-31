@@ -63,3 +63,12 @@ test "the T3 Code model and connection persist apart from the OpenCode model" {
     let off = OverrideStore.decode_tsv(OverrideStore.encode_tsv(back))
     assert !off.t3_enabled && off.t3_model == back.t3_model && off.ai_model == back.ai_model
 }
+
+test "a T3 Code model id with spaces survives a restart, and an OpenCode one is still refused" {
+    let o = OverrideStore.new()
+    o.t3_model = "claude-second/Example Model 2#high"
+    o.ai_model = "example/open model"
+    let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(o))
+    assert back.t3_model == "claude-second/Example Model 2#high" && back.ai_model == ""
+    for bad in ["claude-second/a\tb", "/x y", "x y/", " "] { assert !model_ref_ok(bad, true) }
+}
