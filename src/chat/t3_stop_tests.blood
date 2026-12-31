@@ -39,7 +39,7 @@ test "stopping while the answer is read interrupts nothing, drops the late text 
     let chat = t3t_chat()
     let wait = t3t_running(mut s)
     let (read, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
-    assert t3t_sends(t3t_stop(mut s, 50)).len() == 0 && t3t_has_stopped(s) && t3_net_end(s, T3T_SID) == .Some(T3End.Unread)
+    assert t3t_sends(t3t_stop(mut s, 50)).len() == 0 && t3t_has_stopped(s) && t3_net_fate(s, T3T_SID) == .Some(T3Fate.Unread)
     assert t3t_answer(mut s, read, "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"late\"}]}", 51).len() == 0
     let _ = t3t_apply(mut s, mut chat, 60)
     assert ChatState.last_assistant_text(chat) == ""
