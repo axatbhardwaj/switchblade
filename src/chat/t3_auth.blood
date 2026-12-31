@@ -1,0 +1,268 @@
+/// T3 Code connection lifecycle: connect with OAuth + PKCE, reconnect, disconnect with an offline revoke
+/// queue, the ledger sweep, and the calls the launcher makes on a conversation.
+namespace switchblade
+
+/// Begin a sign-in on a running loopback listener. A queued revoke goes out first.
+priv fn t3_net_connect(mut s: T3NetState, move flow: T3OAuthFlow, grant_id: str) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    t3_retry_revokes(mut s, mut out)
+    let body = t3_register_body(flow.port)
+    s.auth = .Some(T3AuthFlow { flow, grant_id: grant_id.clone(), reconnect: s.conn is T3Conn.AuthRequired || s.grant.is_set() })
+    t3_set_conn(mut s, T3Conn.Authorizing)
+    let _ = t3_post_plain(mut s, T3WireKind.Register, "/oauth/mcp/register", "application/json", body, mut out)
+    out
+}
+
+/// End a sign-in. A failed reconnect still needs one; a failed first connect leaves nothing behind.
+priv fn t3_net_connect_failed(mut s: T3NetState, msg: str) {
+    let reconnect = (s.auth ?? return ()).reconnect
+    s.auth = .None
+    t3_set_conn(mut s, if reconnect { T3Conn.AuthRequired } else { T3Conn.Disconnected })
+    s.events.push(T3Event.ConnectFailed { msg: msg.clone() })
+}
+
+/// Apply what the browser sent back.
+priv fn t3_net_callback(mut s: T3NetState, cb: T3Callback) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    let auth = (s.auth ?? return out).clone()
+    match cb {
+        T3Callback.Pending => ()
+        T3Callback.Code { code, iss } => {
+            if !t3_iss_ok(iss) {
+                t3_net_connect_failed(mut s, "Sign-in came from an unexpected server")
+            } else if auth.client_id.len() == 0 {
+                t3_net_connect_failed(mut s, "Sign-in answered before it started")
+            } else if !s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Token }) {
+                let _ = t3_post_plain(mut s, T3WireKind.Token, "/oauth/mcp/token", "application/x-www-form-urlencoded", t3_token_body(auth.client_id, auth.flow, code), mut out)
+            }
+        }
+        T3Callback.Denied { error } => t3_net_connect_failed(mut s, if error == "access_denied" { "T3 Code sign-in was declined" } else { "T3 Code sign-in failed" })
+        T3Callback.TimedOut => t3_net_connect_failed(mut s, "T3 Code sign-in timed out")
+        T3Callback.Failed => t3_net_connect_failed(mut s, "Couldn't listen for the sign-in reply")
+    }
+    out
+}
+
+/// True while the sign-in still waits for the browser.
+priv fn t3_awaits_callback(s: T3NetState) -> bool {
+    (s.auth is .Some) && !s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Token })
+}
+
+priv fn t3_on_auth_reply(mut s: T3NetState, wire: T3Wire, ev: HttpEvent, now: T3Clock, mut out: Vec<T3Effect>) {
+    let reply = if ev.status == 401 { T3Reply.Failure { code: "http_401", msg: "" } } else { t3_decode(ev, 0) }
+    match wire.kind {
+        T3WireKind.Register => {
+            let auth = (s.auth ?? return ()).clone()
+            if reply is T3Reply.Data { value } && t3_secret_ok(json_str(value, "client_id")) {
+                auth.client_id = json_str(value, "client_id")
+                let url = t3_authorize_url(auth.client_id, auth.flow)
+                s.auth = .Some(auth)
+                s.events.push(T3Event.OpenBrowser { url })
+            } else {
+                t3_net_connect_failed(mut s, if reply is T3Reply.Unreachable { "T3 Code isn't running" } else { "T3 Code refused the sign-in request" })
+            }
+        }
+        T3WireKind.Token => {
+            let auth = (s.auth ?? return ()).clone()
+            if reply is T3Reply.Data { value } {
+                match t3_grant_from_token(value, auth.client_id, auth.grant_id, now.s) {
+                    .Ok(grant) => {
+                        s.auth = .None
+                        s.grant = grant
+                        s.session = T3Session {}
+                        s.catalog = T3Catalog {}
+                        s.last_ok_ns = std.num.max(now.ns, 1)
+                        t3_set_conn(mut s, T3Conn.Ready)
+                        out.push(T3Effect.SaveGrant)
+                        s.events.push(T3Event.Connected)
+                        t3_refresh_catalog(mut s, "", mut out)
+                        t3_sweep(mut s)
+                    }
+                    .Err(msg) => t3_net_connect_failed(mut s, msg)
+                }
+            } else { t3_net_connect_failed(mut s, "T3 Code didn't complete the sign-in") }
+        }
+        T3WireKind.Revoke => t3_finish_disconnect(mut s, ev.kind is HttpEventKind.Response && ev.status == 200, mut out)
+        T3WireKind.RevokeQueued => if ev.kind is HttpEventKind.Response && ev.status == 200 {
+            // `sid` carries the client id of the queued credential this request was for.
+            let client_id = wire.sid
+            s.revokes.retain(|r: T3Revoke| -> bool { r.client_id != client_id })
+            out.push(T3Effect.SaveRevokes)
+        }
+        _ => ()
+    }
+}
+
+/// Send every queued revoke that isn't already on its way.
+priv fn t3_retry_revokes(mut s: T3NetState, mut out: Vec<T3Effect>) {
+    for r in s.revokes {
+        if s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.RevokeQueued && w.sid == r.client_id }) { continue }
+        let id = t3_post_plain(mut s, T3WireKind.RevokeQueued, "/oauth/mcp/revoke", "application/x-www-form-urlencoded", t3_revoke_body(r), mut out)
+        for i in 0..s.wires.len() { if s.wires[i].id == id { s.wires[i].sid = r.client_id.clone() } }
+    }
+}
+
+/// Stop and settle everything Switchblade owns, then revoke the credential.
+priv fn t3_net_disconnect(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    if !s.grant.is_set() || s.conn is T3Conn.Disconnecting { return out }
+    let reachable = s.conn is T3Conn.Ready
+    s.auth = .None
+    s.disconnect_ns = now.ns
+    t3_set_conn(mut s, T3Conn.Disconnecting)
+    let sids: Vec<str> = []
+    for op in s.ops { sids.push(op.sid.clone()) }
+    for sid in sids { t3_detach_op(mut s, sid, false, now, mut out) }
+    if reachable {
+        t3_sweep(mut s)
+        t3_drive_all(mut s, now, mut out)
+    } else { t3_drop_contact(mut s, 0, "", mut out) }
+    t3_continue_disconnect(mut s, now, mut out)
+    out
+}
+
+/// Revoke once the sweep is over or out of time.
+priv fn t3_continue_disconnect(mut s: T3NetState, now: T3Clock, mut out: Vec<T3Effect>) {
+    if !(s.conn is T3Conn.Disconnecting) || s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Revoke }) { return () }
+    let expired = now.ns >= s.disconnect_ns + T3_DISCONNECT_BUDGET_NS
+    if s.detached.len() > 0 && !expired { return () }
+    if s.detached.len() > 0 { t3_drop_contact(mut s, 0, "", mut out) }
+    let body = t3_revoke_body(T3Revoke { client_id: s.grant.client_id.clone(), access_token: s.grant.access_token.clone() })
+    let _ = t3_post_plain(mut s, T3WireKind.Revoke, "/oauth/mcp/revoke", "application/x-www-form-urlencoded", body, mut out)
+}
+
+/// Forget the credential locally. One the server didn't confirm goes to the retry queue first.
+priv fn t3_finish_disconnect(mut s: T3NetState, revoked: bool, mut out: Vec<T3Effect>) {
+    if !revoked {
+        s.revokes.push(T3Revoke { client_id: s.grant.client_id.clone(), access_token: s.grant.access_token.clone() })
+        out.push(T3Effect.SaveRevokes)
+    }
+    t3_drop_contact(mut s, 0, "", mut out)
+    s.grant = T3Grant {}
+    s.catalog = T3Catalog {}
+    s.last_ok_ns = 0
+    s.sweep_due_ns = 0
+    out.push(T3Effect.SaveGrant)
+    t3_set_conn(mut s, T3Conn.Disconnected)
+    s.events.push(T3Event.Disconnected { revoked })
+}
+
+/// Take over the threads an earlier process, connection or conversation left behind. Only a confirmed run,
+/// or a launch this same grant can look up, is ever acted on.
+priv fn t3_sweep(mut s: T3NetState) {
+    s.sweep_due_ns = 0
+    for i in 0..s.rows.len() {
+        if s.rows[i].sid.len() > 0 { continue }
+        let row = s.rows[i].clone()
+        let ours = row.grant_id == s.grant.grant_id
+        let act = match row.kind {
+            T3RowKind.Active => row.run_id.len() > 0
+            T3RowKind.PendingLaunch => ours
+            T3RowKind.PendingSend | T3RowKind.Uncertain => false
+        }
+        if !act {
+            // Nothing can prove which run a lost follow-up or another grant's launch became.
+            s.rows[i].kind = T3RowKind.Uncertain
+            continue
+        }
+        let confirmed = row.kind is T3RowKind.Active
+        let sid = s.alloc_sid()
+        s.rows[i].sid = sid.clone()
+        s.detached.push(T3DetachedOp { op: T3Op {
+            sid, phase: T3Phase.Stopping, grant_id: row.grant_id.clone(), request_id: row.request_id.clone(),
+            thread_id: row.thread_id.clone(), run_id: row.run_id.clone(), prev_run_id: row.prev_run_id.clone(), link: row.link.clone(),
+            created_s: row.created_s, sent: true, acked: confirmed, lost: !confirmed,
+        } })
+    }
+}
+
+// --- Conversation calls ---
+
+pub struct T3Ask {
+    pub sid: str
+    pub title: str
+    pub prompt: str
+}
+
+/// Ask on a conversation: a follow-up when its last run ended, else a new isolated thread.
+/// False when the conversation can't take a question now.
+priv fn t3_net_ask(mut s: T3NetState, ask: T3Ask, now: T3Clock) -> (bool, Vec<T3Effect>) {
+    let out: Vec<T3Effect> = []
+    let conn_ok = s.conn is T3Conn.Ready || s.conn is T3Conn.Offline
+    if !conn_ok || !s.grant.is_live(now.s) || s.ledger_blocked { return (false, out) }
+    if std.text.char_count(ask.prompt) + std.text.char_count(T3_LAUNCH_NOTE) > T3_MESSAGE_MAX { return (false, out) }
+    let op = match t3_take(mut s, ask.sid, 0) {
+        .Some((prev, detached)) => {
+            if detached || !(prev.phase is T3Phase.Idle) {
+                t3_put(mut s, prev, detached)
+                return (false, out)
+            }
+            T3Op {
+                phase: T3Phase.Sending, op_gen: prev.op_gen + 1, is_send: true, sent: false, acked: false, interrupted: false,
+                prev_run_id: prev.run_id.clone(), run_id: "", note: "", ..prev
+            }
+        }
+        .None => T3Op { sid: ask.sid.clone(), title: ask.title.clone(), grant_id: s.grant.grant_id.clone(), created_s: now.s }
+    }
+    op.prompt = ask.prompt.clone()
+    op.started_ns = now.ns
+    t3_drive(mut s, mut op, false, now, mut out)
+    t3_put(mut s, op, false)
+    (true, out)
+}
+
+priv fn t3_net_stop(mut s: T3NetState, sid: str, now: T3Clock) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    if t3_take(mut s, sid, 0) is .Some((op, detached)) {
+        t3_begin_stop(mut s, mut op, "", now, mut out)
+        t3_drive(mut s, mut op, detached, now, mut out)
+        t3_put(mut s, op, detached)
+    }
+    out
+}
+
+priv fn t3_detach_op(mut s: T3NetState, sid: str, dismiss: bool, now: T3Clock, mut out: Vec<T3Effect>) {
+    let (op, _) = t3_take(mut s, sid, 0) ?? return ()
+    if op.phase is T3Phase.Uncertain {
+        if dismiss { t3_drop_row(mut s, op.sid, op.thread_id, mut out) } else { t3_orphan_row(mut s.rows, op.sid) }
+        return ()
+    }
+    t3_begin_stop(mut s, mut op, "", now, mut out)
+    t3_drive(mut s, mut op, true, now, mut out)
+    t3_put(mut s, op, true)
+}
+
+/// The conversation's `ChatState` is going away: stop, confirm and settle its thread on its own.
+/// An uncertain thread keeps its row unless the user dismissed it, and is never touched.
+priv fn t3_net_detach(mut s: T3NetState, sid: str, dismiss: bool, now: T3Clock) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    t3_detach_op(mut s, sid, dismiss, now, mut out)
+    out
+}
+
+/// The link to hand off, or "" when the server never confirmed one.
+priv fn t3_net_link(s: T3NetState, sid: str) -> str {
+    let i = t3_op_index(s, sid) ?? return ""
+    if t3_link_ok(s.ops[i].link) { s.ops[i].link.clone() } else { "" }
+}
+
+/// Bring a finished thread back from the settled list before the user lands on it.
+priv fn t3_net_unsettle(mut s: T3NetState, sid: str) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    let i = t3_op_index(s, sid) ?? return out
+    if s.conn is T3Conn.Ready && s.ops[i].phase is T3Phase.Idle && s.ops[i].thread_id.len() > 0 {
+        let args = "{\"threadId\":${jstr(s.ops[i].thread_id)},\"action\":\"unsettle\"}"
+        let wire = t3_new_wire(mut s, T3WireKind.Unsettle)
+        let _ = t3_call(mut s, wire, "t3_thread_organize", args, mut out)
+    }
+    out
+}
+
+/// The user has the thread now: stop following it and forget it, leaving any run alone.
+priv fn t3_net_release(mut s: T3NetState, sid: str) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    let (op, _) = t3_take(mut s, sid, 0) ?? return out
+    t3_drop_wire(mut s, op.wire, mut out)
+    t3_drop_row(mut s, op.sid, op.thread_id, mut out)
+    out
+}
