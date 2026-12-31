@@ -15,6 +15,18 @@ priv fn t3x_check(mut x: T3Table) {
         let moving = op.retry_at_ns > 0 || (!op.sent && setup) || x.s.wires.any(|w: T3Wire| -> bool { w.id == op.wire })
         if !rests && !moving { x.bad.push("an operation nobody will move again: ${t3x_phase_name(op.phase)}") }
     }
+    // The server is the witness for what the client says became of the newest question.
+    for o in x.s.ops {
+        let on_its_way = x.s.wires.any(|w: T3Wire| -> bool { w.id == o.wire && w.sent && (w.kind is T3WireKind.Launch || w.kind is T3WireKind.Send) })
+        let ended = x.over || x.stopped || x.gone
+        match o.fate {
+            T3Fate.NotRun => if x.heard || on_its_way { x.bad.push("it says a question didn't run that may have") }
+            T3Fate.Maybe => ()
+            T3Fate.Unread | T3Fate.Answered | T3Fate.Ended => if !x.heard || !ended { x.bad.push("it says a question ended that didn't") }
+        }
+        if o.thread_id.len() == 0 && (o.link.len() > 0 || o.acked) { x.bad.push("a thread that is gone left something behind") }
+    }
+    if x.s.ops.len() > 1 { x.bad.push("one chat has two operations") }
     for r in x.s.rows {
         if r.sid.len() == 0 { continue }
         let known = false
@@ -98,7 +110,7 @@ priv fn t3x_cell(sit: T3Sit, detached: bool, input: T3In, second: T3In, order: T
     for step in [input, second] { if step is T3In.Ask || step is T3In.Detach || step is T3In.Dismiss || step is T3In.Release || step is T3In.Disconnect { let_go = true } }
     let finished = sit is T3Sit.Reading || sit is T3Sit.Answered || sit is T3Sit.Unread || sit is T3Sit.SessionGone
     // A restart right here: only the ledger survives.
-    let next = T3Table { s: t3t_ready(), ms: x.ms, run: x.run.clone(), started: x.started, over: x.over, stopped: x.stopped, released: x.released, desktop: x.desktop, mine: x.mine, order }
+    let next = T3Table { s: t3t_ready(), ms: x.ms, run: x.run.clone(), started: x.started, over: x.over, stopped: x.stopped, released: x.released, desktop: x.desktop, mine: x.mine, order, gone: x.gone }
     let sent_launch = x.asks > 0
     // A launch still on its way reaches the server whether or not we live to hear about it.
     if sent_launch && x.mine == 0 && !x.over { t3x_new_run(mut next) }
@@ -113,14 +125,14 @@ priv fn t3x_cell(sit: T3Sit, detached: bool, input: T3In, second: T3In, order: T
     for b in next.bad { x.bad.push("after a restart: $b") }
     if next.asks > 0 { x.bad.push("a restart asked a question") }
     let linked = next.s.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain && t3_link_ok(r.link) })
-    if !next.over && !next.stopped && !next.released && sent_launch && !linked && !forgotten && !(sit is T3Sit.LaunchUnsent) { x.bad.push("a restart forgot a run") }
-    if next.started && (next.over || next.stopped) && !next.desktop && !next.released && !linked && !forgotten && x.settles + next.settles == 0 && x.s.rows.len() > 0 { x.bad.push("a restart never filed our thread away") }
+    if !next.over && !next.stopped && !next.gone && !next.released && sent_launch && !linked && !forgotten && !(sit is T3Sit.LaunchUnsent) { x.bad.push("a restart forgot a run") }
+    if next.started && !next.gone && (next.over || next.stopped) && !next.desktop && !next.released && !linked && !forgotten && x.settles + next.settles == 0 && x.s.rows.len() > 0 { x.bad.push("a restart never filed our thread away") }
     // This process goes on.
     let was_auth = x.s.conn is T3Conn.AuthRequired
     t3x_finish(mut x)
     if finished && !let_go {
-        let end = t3_net_end(x.s, T3T_SID)
-        if end != .Some(T3End.Answered) && end != .Some(T3End.Unread) { x.bad.push("a finished run was forgotten") }
+        let end = t3_net_fate(x.s, T3T_SID)
+        if end != .Some(T3Fate.Answered) && end != .Some(T3Fate.Unread) { x.bad.push("a finished run was forgotten") }
         if x.interrupts > interrupts { x.bad.push("a finished run was interrupted") }
     }
     if x.asks > asks + user_asks { x.bad.push("a question went out more often than it was asked") }
@@ -135,9 +147,9 @@ priv fn t3x_cell(sit: T3Sit, detached: bool, input: T3In, second: T3In, order: T
     if uncertain && !doubt { x.bad.push("a thread turned uncertain without a cause") }
     // Without a sign-in, or when the server goes down during the disconnect, nothing can be stopped.
     let cut_off = input is T3In.NoAuth || second is T3In.NoAuth || ((second is T3In.Dropped || second is T3In.Outage) && disconnected)
-    if x.started && !x.over && !x.stopped && !x.released && !doubt && !cut_off { x.bad.push("a run was left going") }
+    if x.started && !x.over && !x.stopped && !x.gone && !x.released && !doubt && !cut_off { x.bad.push("a run was left going") }
     // A failed filing keeps its row for the next start. Forgetting it is what must not happen.
-    if x.started && (x.over || x.stopped) && x.s.rows.len() == 0 && x.s.ops.len() == 0 && !x.desktop && !x.released && !doubt && !forgotten && !cut_off && x.settles == 0 && !uncertain { x.bad.push("our thread was never filed away") }
+    if x.started && !x.gone && (x.over || x.stopped) && x.s.rows.len() == 0 && x.s.ops.len() == 0 && !x.desktop && !x.released && !doubt && !forgotten && !cut_off && x.settles == 0 && !uncertain { x.bad.push("our thread was never filed away") }
     x.bad.clone()
 }
 
@@ -162,8 +174,8 @@ test "each phase and each end is reachable, so none is missing from the table" {
         let x = t3x_build(t3x_phase_sit(p))
         assert x.s.ops.len() == 1 && x.s.ops[0].phase == p && x.bad.len() == 0
     }
-    for e in [T3End.Answered, T3End.Unread, T3End.Stopped, T3End.Failed, T3End.NotSent] {
-        let x = t3x_build(t3x_end_sit(e))
-        assert t3_net_end(x.s, T3T_SID) == .Some(e)
+    for e in [T3Fate.NotRun, T3Fate.Maybe, T3Fate.Unread, T3Fate.Answered, T3Fate.Ended] {
+        let x = t3x_build(t3x_fate_sit(e))
+        assert t3_net_fate(x.s, T3T_SID) == .Some(e)
     }
 }
