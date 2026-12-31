@@ -1,0 +1,74 @@
+/// Handing a T3 Code thread to the user, and the text Switchblade still holds for one.
+namespace switchblade
+
+/// What the user typed for `chat` that never reached T3 Code, or "".
+priv fn app_t3_unsent_text(st: LauncherState, chat: ChatState) -> str {
+    if !(chat.backend is AiBackend.T3Code) { return "" }
+    if chat.held_prompt.len() > 0 { return chat.held_prompt.clone() }
+    let n = chat.turns.len()
+    if n > 0 && t3_net_unsent(st.live.http.t3, ChatState.session_id(chat)) { chat.turns[n - 1].user_prompt.clone() } else { "" }
+}
+
+/// The newest uncertain thread with a link, so a blank chat can still open it after a restart.
+priv fn t3_uncertain_row(rows: Vec<T3Row>) -> Option<T3Row> {
+    let i = rows.len()
+    while i > 0 {
+        i = i - 1
+        if rows[i].kind is T3RowKind.Uncertain && t3_link_ok(rows[i].link) { return .Some(rows[i].clone()) }
+    }
+    .None
+}
+
+/// Open in T3 Code: hand the thread to the user, by browser or by copied link. If neither works, keep it.
+priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_set_toast(mut st, "Opened in T3 Code", now_ns)
+        return ()
+    }
+    let clock = app_t3_clock(st, now_ns)
+    let sid = ChatState.session_id(st.chat)
+    let link = t3_net_link(st.live.http.t3, sid)
+    let old_row = if link.len() == 0 && st.chat.turns.len() == 0 { t3_uncertain_row(st.live.http.t3.rows) } else { Option<T3Row>.None }
+    if old_row is .Some(r) { link = r.link.clone() }
+    if !t3_link_ok(link) {
+        app_set_toast(mut st, if st.chat.turns.len() == 0 { "Send a message first to open in T3 Code" } else { "No T3 Code thread to open yet" }, now_ns)
+        return ()
+    }
+    // Let go on disk first: a thread still listed after the user took it over would be stopped on the next start.
+    let kept = st.live.http.t3.rows.clone()
+    let thread_id = if old_row is .Some(r) { r.thread_id.clone() } else { t3_net_thread(st.live.http.t3, sid) }
+    let effs: Vec<T3Effect> = []
+    t3_drop_row(mut st.live.http.t3, sid, thread_id, mut effs)
+    app_t3_run_effects(mut st, host, move effs, clock)
+    if st.live.http.t3.ledger_dirty {
+        st.live.http.t3.rows = kept
+        app_set_toast(mut st, "Couldn't update the T3 Code thread list, so nothing was opened", now_ns)
+        return ()
+    }
+    let unsettle = t3_net_unsettle(mut st.live.http.t3, sid)
+    app_t3_run_effects(mut st, host, move unsettle, clock)
+    let opened = open_url_opened(link)
+    if !opened && !host_write_clipboard_as(host, link, ClipboardWriteKind.Standard) {
+        st.live.http.t3.rows = kept
+        app_t3_save_ledger(mut st)
+        app_set_toast(mut st, "Couldn't open T3 Code or copy its link. Try again.", now_ns)
+        return ()
+    }
+    // Text that never went out goes back to the composer, as the user typed it.
+    let left = app_t3_unsent_text(st, st.chat)
+    if left.len() > 0 && st.query.len() > 0 { left = "$left ${st.query}" } else if left.len() == 0 { left = st.query.clone() }
+    if old_row is .None {
+        let released = t3_net_release(mut st.live.http.t3, sid)
+        app_t3_run_effects(mut st, host, move released, clock)
+        app_chat_start_over(mut st, st.chat.gen)
+    }
+    app_ai_sync_server(mut st)
+    app_chat_clear_composer(mut st)
+    if left.len() > 0 { app_set_query_plain(mut st, left) }
+    if opened {
+        st.panel.reset_to_root_on_show = left.len() == 0
+        app_hide(mut st, host)
+    } else {
+        app_set_toast(mut st, "Couldn't open a browser. Copied the T3 Code link.", now_ns)
+    }
+}
