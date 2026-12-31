@@ -214,6 +214,8 @@ pub struct OverrideStore {
     pub fallbacks_set: bool = false
     /// True when an existing `overrides.tsv` could not be read (blocks saves until reloaded).
     pub read_failed: bool = false
+    /// This launcher owns T3 Code's state, so it may change its lines. Not stored.
+    pub t3_owner: bool = false
 }
 
 pub fn OverrideStore.new_unseeded() -> OverrideStore {
