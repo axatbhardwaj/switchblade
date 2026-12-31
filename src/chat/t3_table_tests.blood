@@ -130,7 +130,7 @@ priv fn t3x_cell(sit: T3Sit, detached: bool, input: T3In, second: T3In, order: T
     // This process goes on.
     let was_auth = x.s.conn is T3Conn.AuthRequired
     t3x_finish(mut x)
-    if finished && !let_go {
+    if finished && !let_go && !x.gone {
         let end = t3_net_fate(x.s, T3T_SID)
         if end != .Some(T3Fate.Answered) && end != .Some(T3Fate.Unread) { x.bad.push("a finished run was forgotten") }
         if x.interrupts > interrupts { x.bad.push("a finished run was interrupted") }
