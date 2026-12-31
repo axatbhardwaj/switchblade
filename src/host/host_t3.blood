@@ -18,6 +18,8 @@ pub struct T3HostState {
     pub revoke_retry_ns: u64 = 0
     /// Wall time at one monotonic instant, refreshed every tick.
     pub anchor: T3Clock = T3Clock { ns: 0, s: 0 }
+    /// The backend Root's Ask AI entries name right now.
+    pub named: AiBackend = AiBackend.OpenCode
     /// Text a handoff gave back. It returns to the composer the next time Ask AI opens.
     pub returned: str = ""
     /// The config folder this launcher holds open, as a home. Every private file is reached through it. "" when
@@ -78,6 +80,11 @@ priv fn app_t3_run_effects(mut st: LauncherState, host: HostHandle, move effs: V
                     queue.append_move(move more)
                 }
                 T3Effect.SaveRevokes => app_t3_save_revokes(mut st)
+                T3Effect.Exchange => {
+                    let on_record = !st.live.http.t3.revokes_dirty
+                    let more = t3_net_exchange(mut st.live.http.t3, on_record)
+                    queue.append_move(move more)
+                }
                 T3Effect.Cancel { wire_id } => app_t3_cancel_wire(mut st.live.http, host, wire_id)
                 T3Effect.Send { wire_id, spec, body, guarded } => {
                     // A launch or send may have waited since its row was written, so check the disk state now.
@@ -147,7 +154,7 @@ priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
             T3OAuth.cancel(host)
         }
     }
-    if st.live.http.t3.revokes.len() > 0 && now_ns >= st.live.t3.revoke_retry_ns {
+    if app_t3_revokes_due(st) && now_ns >= st.live.t3.revoke_retry_ns {
         st.live.t3.revoke_retry_ns = now_ns + T3_REVOKE_RETRY_NS
         if st.live.http.t3.revokes_dirty { app_t3_save_revokes(mut st) }
         let effs: Vec<T3Effect> = []
@@ -167,6 +174,13 @@ priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     app_t3_run_effects(mut st, host, move effs, clock)
     app_t3_flush(mut st, host, now_ns)
     app_t3_pump_held(mut st, host, now_ns)
+    app_ai_sync_labels(mut st)
+}
+
+/// Something is left to revoke, or to write down about it.
+@budget(max_heap_allocs: 0)
+priv fn app_t3_revokes_due(st: LauncherState) -> bool {
+    st.live.http.t3.revokes.len() > 0 || (st.live.http.t3.revokes_dirty && !st.live.http.t3.revokes_blocked && st.live.t3.home.len() > 0)
 }
 
 /// Local requests end with the process; the thread list on disk lets the next start clean up.
@@ -183,7 +197,7 @@ priv fn app_t3_next_wait_ms(st: LauncherState, now_ns: u64) -> u64 {
     if !(st.live.t3.request is T3Request.None) || st.live.t3.probe || st.live.http.t3.events.len() > 0 { return 1 }
     let wait = t3_net_next_wait_ms(st.live.http.t3, now_ns)
     if !app_t3_owns(st) && !st.live.t3.replaced && (app_t3_on(st) || st.live.t3.leftovers) { wait = std.num.min(wait, occ_due_ms(st.live.t3.claim_due_ns, now_ns)) }
-    if st.live.http.t3.revokes.len() > 0 { std.num.min(wait, occ_due_ms(st.live.t3.revoke_retry_ns, now_ns)) } else { wait }
+    if app_t3_revokes_due(st) { std.num.min(wait, occ_due_ms(st.live.t3.revoke_retry_ns, now_ns)) } else { wait }
 }
 
 // --- Client events ---
