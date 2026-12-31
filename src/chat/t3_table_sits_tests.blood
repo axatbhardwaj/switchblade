@@ -40,6 +40,8 @@ struct T3Table {
     mine: u64 = 0
     desktop: bool = false
     settles: u64 = 0
+    /// The client just heard who else is on the thread. Only then may it file the thread away.
+    looked: bool = false
     order: T3Order = T3Order.Oldest
     turn: u64 = 0
     bad: Vec<str> = []
@@ -86,6 +88,7 @@ priv fn t3x_sent(mut x: T3Table, effs: Vec<T3Effect>) {
             else if body.contains("\"tools/call\"") || body.contains("notifications/initialized") { x.bad.push("a call left without its session") }
             if body.contains("\"settle\"") {
                 x.settles = x.settles + 1
+                if !x.looked { x.bad.push("a thread was filed away without a fresh look") }
                 if x.desktop { x.bad.push("a thread the user works in was filed away") }
                 if x.s.ops.any(|o: T3Op| -> bool { o.thread_id == "thread-a" && !(o.phase is T3Phase.Uncertain) }) { x.bad.push("a thread was filed away under its open chat") }
             }
@@ -172,12 +175,14 @@ priv fn t3x_other(w: T3Wire) -> HttpEvent {
 
 priv fn t3x_answer(mut x: T3Table, id: u64, ev: HttpEvent) {
     x.ms = x.ms + 5
+    x.looked = x.s.wires.any(|w: T3Wire| -> bool { w.id == id && w.kind is T3WireKind.Sole })
     let effs = t3_net_on_http(mut x.s, id, ev, t3t_at(x.ms))
     t3x_sent(mut x, effs)
 }
 
 priv fn t3x_tick(mut x: T3Table, ms: u64) {
     x.ms = x.ms + ms
+    x.looked = false
     let effs = t3_net_tick(mut x.s, t3t_at(x.ms))
     t3x_sent(mut x, effs)
 }
@@ -206,6 +211,7 @@ priv fn t3x_good_one(mut x: T3Table) {
 /// Apply one action, timer or reply. False when it can't happen here.
 priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
     let at = t3t_at(x.ms + 1)
+    x.looked = false
     match input {
         T3In.Nothing => ()
         // The user opens the thread in T3 Code and asks something there.
