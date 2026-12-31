@@ -8,10 +8,10 @@ enum T3Sit { LaunchUnsent, LaunchSent, LaunchLost, LaunchFound, Running, Scannin
 priv const T3X_SITS: Vec<T3Sit> = [T3Sit.LaunchUnsent, T3Sit.LaunchSent, T3Sit.LaunchLost, T3Sit.LaunchFound, T3Sit.Running, T3Sit.Scanning, T3Sit.Approval, T3Sit.Reading, T3Sit.SendUnsent, T3Sit.SendSent, T3Sit.StopUnacked, T3Sit.StopSendUnacked, T3Sit.StopAsked, T3Sit.StopConfirming, T3Sit.Answered, T3Sit.Unread, T3Sit.Stopped, T3Sit.Failed, T3Sit.NotSent, T3Sit.Uncertain, T3Sit.Recovering, T3Sit.SessionGone, T3Sit.Browsing, T3Sit.LaunchShared]
 
 @derive(Copy, Eq)
-enum T3In { Nothing, Refresh, DesktopRun, Ask, Stop, Detach, Dismiss, Release, Unsettle, Reread, Disconnect, Tick6, Tick21, Tick121, Tick601, Good, OtherRun, Vague, Refused, NoSession, NoAuth, Dropped, Outage, TimedOut, Garbage }
+enum T3In { Nothing, Refresh, DesktopRun, Ask, Stop, Detach, Dismiss, Release, Unsettle, Reread, Disconnect, Tick6, Tick21, Tick121, Tick601, Good, OtherRun, Vague, Refused, NoSession, NoAuth, Dropped, Outage, TimedOut, Garbage, NeverSent }
 
-priv const T3X_INPUTS: Vec<T3In> = [T3In.Nothing, T3In.Refresh, T3In.DesktopRun, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Unsettle, T3In.Reread, T3In.Disconnect, T3In.Tick6, T3In.Tick21, T3In.Tick121, T3In.Tick601, T3In.Good, T3In.OtherRun, T3In.Vague, T3In.Refused, T3In.NoSession, T3In.NoAuth, T3In.Dropped, T3In.Outage, T3In.TimedOut, T3In.Garbage]
-priv const T3X_SECOND: Vec<T3In> = [T3In.Nothing, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Reread, T3In.Disconnect, T3In.Tick21, T3In.Good, T3In.Dropped, T3In.Outage, T3In.NoAuth, T3In.NoSession, T3In.DesktopRun, T3In.TimedOut]
+priv const T3X_INPUTS: Vec<T3In> = [T3In.Nothing, T3In.Refresh, T3In.DesktopRun, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Unsettle, T3In.Reread, T3In.Disconnect, T3In.Tick6, T3In.Tick21, T3In.Tick121, T3In.Tick601, T3In.Good, T3In.OtherRun, T3In.Vague, T3In.Refused, T3In.NoSession, T3In.NoAuth, T3In.Dropped, T3In.Outage, T3In.TimedOut, T3In.Garbage, T3In.NeverSent]
+priv const T3X_SECOND: Vec<T3In> = [T3In.Nothing, T3In.Ask, T3In.Stop, T3In.Detach, T3In.Dismiss, T3In.Release, T3In.Reread, T3In.Disconnect, T3In.Tick21, T3In.Good, T3In.Dropped, T3In.Outage, T3In.NoAuth, T3In.NoSession, T3In.DesktopRun, T3In.TimedOut, T3In.NeverSent]
 
 /// Which open request the server answers next.
 @derive(Copy, Eq)
@@ -262,14 +262,14 @@ priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
             if t3x_wire(x) is .None { return false }
             t3x_good_one(mut x)
         }
-        T3In.OtherRun | T3In.Vague | T3In.Refused | T3In.NoSession | T3In.NoAuth | T3In.Dropped | T3In.TimedOut | T3In.Garbage => {
+        T3In.OtherRun | T3In.Vague | T3In.Refused | T3In.NoSession | T3In.NoAuth | T3In.Dropped | T3In.TimedOut | T3In.Garbage | T3In.NeverSent => {
             let w = t3x_wire(x) ?? return false
             if input is T3In.NoSession { x.live = "gone" }
             if input is T3In.OtherRun && w.kind is T3WireKind.Sole { x.desktop = true }
             // A handshake is about no run at all.
             if input is T3In.OtherRun && (w.kind is T3WireKind.Init || w.kind is T3WireKind.Initialized) { return false }
-            // A refused question never became a run.
-            if (input is T3In.Refused || input is T3In.NoSession || input is T3In.NoAuth) && (w.kind is T3WireKind.Launch || w.kind is T3WireKind.Send) { x.over = true }
+            // A question that was refused, or never left, never became a run.
+            if (input is T3In.Refused || input is T3In.NeverSent || input is T3In.NoSession || input is T3In.NoAuth) && (w.kind is T3WireKind.Launch || w.kind is T3WireKind.Send) { x.over = true }
             // A launch whose answer got lost still started a run.
             let lost = input is T3In.Dropped || input is T3In.TimedOut || input is T3In.Garbage || input is T3In.OtherRun || input is T3In.Vague
             if w.kind is T3WireKind.Launch && lost { t3x_new_run(mut x) }
@@ -280,6 +280,7 @@ priv fn t3x_apply(mut x: T3Table, input: T3In) -> bool {
                 T3In.NoSession => t3t_http(404, "{}", "")
                 T3In.NoAuth => t3t_http(401, "{}", "")
                 T3In.Dropped => HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }
+                T3In.NeverSent => HttpEvent { kind: HttpEventKind.Error, meta: "not_sent" }
                 T3In.TimedOut => HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }
                 _ => t3t_http(200, "not json", "")
             }
@@ -463,5 +464,6 @@ priv fn t3x_in_name(v: T3In) -> str {
         T3In.Outage => "outage"
         T3In.TimedOut => "timed out"
         T3In.Garbage => "garbage"
+        T3In.NeverSent => "never sent"
     }
 }
