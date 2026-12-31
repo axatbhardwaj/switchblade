@@ -154,14 +154,21 @@ priv fn app_t3_init(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     st.live.http.t3.saved_model = st.overrides.t3_model.clone()
     st.live.t3.leftovers = t3_has_files(st.home)
     if app_t3_on(st) || st.live.t3.leftovers { let _ = app_t3_claim(mut st, host, now_ns) }
-    app_ai_sync_command(mut st)
     app_ai_claim_chat(mut st)
+    app_ai_label(mut st)
 }
 
 /// Load the stored sign-in and thread list, and take over threads an earlier process left behind.
 priv fn app_t3_load(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
     let stored = app_t3_load_files(mut st)
     let clock = app_t3_clock(st, now_ns)
+    if st.live.http.t3.unanswered {
+        // The last process ended before the server said what it issued. Say so once.
+        t3_note_unknown_access(mut st.live.http.t3)
+        let effs: Vec<T3Effect> = []
+        t3_exchange_over(mut st.live.http.t3, mut effs)
+        app_t3_run_effects(mut st, host, move effs, clock)
+    }
     // Settings that couldn't be read don't mean T3 Code was switched off.
     if !app_t3_on(st) && !st.overrides.read_failed && stored is .Some(old) {
         // A disconnect couldn't queue this one's revoke. Queue it now, then the file can go.
@@ -171,7 +178,14 @@ priv fn app_t3_load(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
         app_t3_run_effects(mut st, host, move effs, clock)
     }
     if app_t3_on(st) {
-        if stored is .Some(grant) { st.live.http.t3.grant = grant.clone() }
+        if stored is .Some(grant) {
+            st.live.http.t3.grant = grant.clone()
+            // A new sign-in that failed halfway can leave the one it kept on the list.
+            if st.live.http.t3.revokes.any(|r: T3Revoke| -> bool { r.access_token == grant.access_token }) {
+                st.live.http.t3.revokes.retain(|r: T3Revoke| -> bool { r.access_token != grant.access_token })
+                app_t3_save_revokes(mut st)
+            }
+        }
         t3_set_conn(mut st.live.http.t3, if st.live.http.t3.grant.is_live(clock.s) { T3Conn.Ready } else { T3Conn.AuthRequired })
         // Due at once: the first tick sweeps.
         if st.live.http.t3.rows.len() > 0 { st.live.http.t3.sweep_due_ns = 1 }
