@@ -47,6 +47,8 @@ priv fn t3t_launcher(mode: ViewMode) -> LauncherState needs { std.sys.Clock } {
     st.visible = true
     st.overrides.t3_enabled = true
     st.live.http.t3 = t3t_ready()
+    st.live.t3.owned = true
+    st.overrides.t3_owner = true
     st.live.http.t3.last_ok_ns = std.sys.Clock.now()
     st.live.http.t3.grant.expires_at_s = 4_000_000_000
     app_t3_set_anchor(mut st, std.sys.Clock.now())
