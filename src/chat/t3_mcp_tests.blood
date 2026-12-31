@@ -66,4 +66,5 @@ test "ids, links and session ids must match their exact grammar" {
         "", "https://app.t3.codes/threads/", "http://app.t3.codes/threads/example", "https://app.t3.codes.evil.example/threads/example",
         "https://app.t3.codes/threads/a b", "https://app.t3.codes/threads/a\"b", "https://app.t3.codes/threads/../settings", "https://app.t3.codes/threads/a?x=1", "https://app.t3.codes/threads/a\n",
     ] { assert !t3_link_ok(bad) }
+    for tail in ["%2e%2e/settings", "a/%2E%2e%2Fsettings", "a%5cb", "a/%2e"] { assert !t3_link_ok("$T3_LINK_PREFIX$tail") }
 }
