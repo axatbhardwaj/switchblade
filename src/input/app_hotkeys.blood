@@ -97,6 +97,7 @@ priv fn system_action_view(act: SystemAction) -> Option<ViewMode> {
         SystemAction.OpenChat => Option<ViewMode>.Some(ViewMode.Chat)
         SystemAction.OpenAudio => Option<ViewMode>.Some(ViewMode.Audio)
         SystemAction.OpenBluetooth => Option<ViewMode>.Some(ViewMode.Bluetooth)
+        SystemAction.T3Connect | SystemAction.T3Disconnect => Option<ViewMode>.Some(ViewMode.Root)
         SystemAction.OpenSnippets | SystemAction.CreateSnippet => Option<ViewMode>.Some(ViewMode.Snippets)
         SystemAction.EditQuicklinks | SystemAction.SaveCurrentPage => Option<ViewMode>.Some(ViewMode.Quicklinks)
         SystemAction.ImportLauncher | SystemAction.CreateEvent | SystemAction.OpenWhatsNew => Option<ViewMode>.Some(ViewMode.Root)
