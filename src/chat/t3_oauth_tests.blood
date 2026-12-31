@@ -35,7 +35,7 @@ test "the grant, revoke queue and ledger survive a round trip and refuse damage"
     assert t3_grant_decode(t3_grant_encode(g)) is .Some(back) && back.access_token == g.access_token && back.expires_at_s == g.expires_at_s && back.grant_id == g.grant_id
     assert g.is_live(1_999_999_999) && !g.is_live(2_000_000_000)
     assert t3_grant_decode(std.text.replace(t3_grant_encode(g), "3773", "4000")) is .None && t3_grant_decode("{}") is .None
-    let revokes = t3_revokes_decode(t3_revokes_encode([T3Revoke { client_id: "client-1", access_token: "token-1" }, T3Revoke { client_id: "client-2", access_token: "token-2" }])) ?? []
+    let revokes = t3_revokes_decode(t3_revokes_encode([T3Revoke { client_id: "client-1", access_token: "token-1" }, T3Revoke { client_id: "client-2", access_token: "token-2" }], false)) ?? []
     assert revokes.len() == 2 && revokes[1].access_token == "token-2"
     let row = T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Active, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: "https://app.t3.codes/threads/example-env/example-thread", created_s: 42, runs: 3, sid: "ses_switchblade_t3_1" }
     let raw = t3_ledger_encode([row.clone(), T3Row { grant_id: T3T_GRANT_ID, request_id: "sb-2", created_s: 43 }])
