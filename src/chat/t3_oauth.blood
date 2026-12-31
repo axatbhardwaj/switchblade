@@ -1,0 +1,286 @@
+/// T3 Code sign-in documents and private files: request bodies, response checks, the stored grant, the
+/// offline revoke queue and the thread ledger. Files live in Switchblade's config folder (`0700` folder,
+/// `0600` files, atomic replace, never through a symlink). Secrets here never reach a log or a toast.
+namespace switchblade
+
+priv const T3_SCOPE_READ: str = "orchestration:read"
+priv const T3_SCOPE_OPERATE: str = "orchestration:operate"
+priv const T3_SCOPES: str = "orchestration:read orchestration:operate"
+priv const T3_AUTH_TIMEOUT_MS: u64 = 120_000
+priv const T3_FILE_MAX: u64 = 1_048_576
+priv const T3_GRANT_FILE: str = "t3_oauth.json"
+priv const T3_REVOKE_FILE: str = "t3_pending_revoke.json"
+priv const T3_LEDGER_FILE: str = "t3_threads.tsv"
+/// A launch the server never saw may be forgotten after this long.
+priv const T3_PRUNE_AFTER_S: i64 = 300
+
+/// The stored credential. `grant_id` is random per connect, so work from an earlier grant is never mistaken for this one's.
+pub struct T3Grant {
+    pub grant_id: str = ""
+    pub client_id: str = ""
+    pub access_token: str = ""
+    pub expires_at_s: i64 = 0
+    pub scope: str = ""
+}
+
+/// A disconnected credential the server hasn't confirmed revoking.
+pub struct T3Revoke {
+    pub client_id: str
+    pub access_token: str
+}
+
+@derive(Copy, Eq)
+pub enum T3RowKind {
+    PendingLaunch,
+    PendingSend,
+    Active,
+    Uncertain,
+}
+
+/// One thread Switchblade owns, written before each launch or send so a crash never loses it.
+pub struct T3Row {
+    pub grant_id: str = ""
+    pub kind: T3RowKind = T3RowKind.PendingLaunch
+    pub request_id: str = ""
+    pub thread_id: str = ""
+    pub prev_run_id: str = ""
+    pub run_id: str = ""
+    pub link: str = ""
+    pub created_s: i64 = 0
+    /// The conversation that owns the row in this process; "" for a row left by an earlier one. Not stored.
+    pub sid: str = ""
+}
+
+pub fn T3Grant.is_set(g: T3Grant) -> bool { g.access_token.len() > 0 }
+pub fn T3Grant.is_live(g: T3Grant, now_s: i64) -> bool { g.is_set() && now_s < g.expires_at_s }
+
+priv fn t3_hex(bytes: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 0x0f).to_u64()))
+    }
+    bytes_into_str(out)
+}
+
+/// 32 lowercase hex digits from 16 random bytes, or "" when the system can't provide them.
+priv fn t3_random_id() -> str needs { plugin.host.Entropy } {
+    let raw = plugin.host.Entropy.bytes(16)
+    if raw.len() == 16 { t3_hex(raw) } else { "" }
+}
+
+priv fn t3_grant_id_ok(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..32 { if !((id.byte(i) >= '0' && id.byte(i) <= '9') || (id.byte(i) >= 'a' && id.byte(i) <= 'f')) { return false } }
+    true
+}
+
+/// A token or client id: visible ASCII, so it can't break out of a header or a form.
+priv fn t3_secret_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 4096 { return false }
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) > '~' { return false } }
+    true
+}
+
+// --- Sign-in requests and responses ---
+
+priv fn t3_redirect_uri(port: u64) -> str { "http://127.0.0.1:$port/callback" }
+
+priv fn t3_register_body(port: u64) -> str {
+    "{\"client_name\":\"Switchblade\",\"redirect_uris\":[${jstr(t3_redirect_uri(port))}],\"grant_types\":[\"authorization_code\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\",\"scope\":${jstr(T3_SCOPES)}}"
+}
+
+priv fn t3_form(fields: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for (name, value) in fields { parts.push("$name=${http_url_encode(value)}") }
+    std.text.join(parts, "&")
+}
+
+priv fn t3_authorize_url(client_id: str, flow: T3OAuthFlow) -> str {
+    let query = t3_form([
+        ("response_type", "code"), ("client_id", client_id.clone()), ("redirect_uri", t3_redirect_uri(flow.port)),
+        ("scope", T3_SCOPES), ("state", flow.state.clone()), ("code_challenge", flow.challenge.clone()),
+        ("code_challenge_method", "S256"), ("resource", T3_MCP_URL),
+    ])
+    "$T3_ORIGIN/oauth/mcp/authorize?$query"
+}
+
+priv fn t3_token_body(client_id: str, flow: T3OAuthFlow, code: str) -> str {
+    t3_form([
+        ("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", t3_redirect_uri(flow.port)),
+        ("client_id", client_id.clone()), ("code_verifier", flow.verifier.clone()), ("resource", T3_MCP_URL),
+    ])
+}
+
+priv fn t3_revoke_body(r: T3Revoke) -> str {
+    t3_form([("token", r.access_token.clone()), ("client_id", r.client_id.clone())])
+}
+
+/// RFC 9207: an issuer that came back must be the local server.
+priv fn t3_iss_ok(iss: str) -> bool { iss.len() == 0 || iss == T3_ORIGIN }
+
+priv fn t3_scope_ok(scope: str) -> bool {
+    let read = false
+    let operate = false
+    for s in std.text.split(scope, " ") {
+        if s == T3_SCOPE_READ { read = true }
+        if s == T3_SCOPE_OPERATE { operate = true }
+    }
+    read && operate
+}
+
+/// Check a token response and turn it into a grant that expires `expires_in` seconds from `now_s`.
+priv fn t3_grant_from_token(v: std.json.Value, client_id: str, grant_id: str, now_s: i64) -> Result<T3Grant, str> {
+    if std.text.lower(json_str(v, "token_type")) != "bearer" { return .Err("T3 Code sent an unknown token type") }
+    let access_token = json_str(v, "access_token")
+    if !t3_secret_ok(access_token) { return .Err("T3 Code sent an unusable token") }
+    let scope = json_str(v, "scope")
+    if !t3_scope_ok(scope) { return .Err("T3 Code didn't grant the access Ask AI needs") }
+    let expires_in = json_u64(v, "expires_in", 0)
+    if expires_in == 0 || expires_in > 315_360_000 { return .Err("T3 Code sent an invalid token lifetime") }
+    if !t3_grant_id_ok(grant_id) { return .Err("Couldn't create a secure connection ID") }
+    .Ok(T3Grant { grant_id: grant_id.clone(), client_id: client_id.clone(), access_token, expires_at_s: now_s + expires_in.to_i64(), scope })
+}
+
+// --- Stored documents ---
+
+priv fn t3_grant_encode(g: T3Grant) -> str {
+    "{\"grant_id\":${jstr(g.grant_id)},\"client_id\":${jstr(g.client_id)},\"access_token\":${jstr(g.access_token)},\"expires_at_epoch_s\":${g.expires_at_s},\"scope\":${jstr(g.scope)},\"endpoint\":${jstr(T3_MCP_URL)}}\n"
+}
+
+priv fn t3_grant_decode(raw: str) -> Option<T3Grant> {
+    let v = json_parse(raw) ?? return .None
+    let g = T3Grant {
+        grant_id: json_str(v, "grant_id"), client_id: json_str(v, "client_id"), access_token: json_str(v, "access_token"),
+        expires_at_s: json_u64(v, "expires_at_epoch_s", 0).to_i64(), scope: json_str(v, "scope"),
+    }
+    let ok = json_str(v, "endpoint") == T3_MCP_URL && t3_grant_id_ok(g.grant_id) && t3_secret_ok(g.client_id)
+        && t3_secret_ok(g.access_token) && t3_scope_ok(g.scope) && g.expires_at_s > 0
+    if ok { .Some(g) } else { .None }
+}
+
+priv fn t3_revokes_encode(items: Vec<T3Revoke>) -> str {
+    let parts: Vec<str> = []
+    for r in items { parts.push("{\"client_id\":${jstr(r.client_id)},\"access_token\":${jstr(r.access_token)}}") }
+    "{\"revokes\":[${std.text.join(parts, ",")}]}\n"
+}
+
+priv fn t3_revokes_decode(raw: str) -> Vec<T3Revoke> {
+    let out: Vec<T3Revoke> = []
+    let v = json_parse(raw) ?? return out
+    if json_get(v, "revokes") is .Some(std.json.Value.List { items }) {
+        for i in 0..items.len() {
+            let it = items[i]
+            let r = T3Revoke { client_id: json_str(it, "client_id"), access_token: json_str(it, "access_token") }
+            if t3_secret_ok(r.client_id) && t3_secret_ok(r.access_token) { out.push(r) }
+        }
+    }
+    out
+}
+
+pub fn T3RowKind.slug(k: T3RowKind) -> str {
+    match k {
+        T3RowKind.PendingLaunch => "pending_launch"
+        T3RowKind.PendingSend => "pending_send"
+        T3RowKind.Active => "active"
+        T3RowKind.Uncertain => "uncertain"
+    }
+}
+
+priv fn t3_row_kind(slug: str) -> Option<T3RowKind> {
+    match slug {
+        "pending_launch" => .Some(T3RowKind.PendingLaunch)
+        "pending_send" => .Some(T3RowKind.PendingSend)
+        "active" => .Some(T3RowKind.Active)
+        "uncertain" => .Some(T3RowKind.Uncertain)
+        _ => .None
+    }
+}
+
+/// One tab-separated line per thread. Every field passed `t3_id_ok` or `t3_link_ok`, so none can hold a tab.
+priv fn t3_ledger_encode(rows: Vec<T3Row>) -> str {
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 256)
+    for r in rows {
+        out.push_str("${r.grant_id}\t${r.kind.slug()}\t${r.request_id}\t${r.thread_id}\t${r.prev_run_id}\t${r.run_id}\t${r.link}\t${r.created_s}\n")
+    }
+    bytes_into_str(out)
+}
+
+priv fn t3_blank_or_id(s: str) -> bool { s.len() == 0 || t3_id_ok(s) }
+
+/// Decode the ledger, or `None` when any line is malformed, so a damaged file is never overwritten.
+priv fn t3_ledger_decode(raw: str) -> Option<Vec<T3Row>> {
+    let out: Vec<T3Row> = []
+    for line in std.text.split(raw, "\n") {
+        if line.len() == 0 { continue }
+        let c = std.text.split(line, "\t")
+        if c.len() != 8 { return .None }
+        let kind = t3_row_kind(c[1]) ?? return .None
+        let created_s = (parse_u64(c[7]) ?? return .None).to_i64()
+        if !t3_grant_id_ok(c[0]) || !t3_id_ok(c[2]) || !t3_blank_or_id(c[3]) || !t3_blank_or_id(c[4]) || !t3_blank_or_id(c[5]) { return .None }
+        if c[6].len() > 0 && !t3_link_ok(c[6]) { return .None }
+        if (kind is T3RowKind.Active || kind is T3RowKind.PendingSend) && c[3].len() == 0 { return .None }
+        out.push(T3Row {
+            grant_id: c[0].clone(), kind, request_id: c[2].clone(), thread_id: c[3].clone(),
+            prev_run_id: c[4].clone(), run_id: c[5].clone(), link: c[6].clone(), created_s,
+        })
+    }
+    .Some(out)
+}
+
+// --- Private files ---
+
+priv fn t3_config_dir(home: str) -> str {
+    let (sb_home, user_home) = oc_split_store_home(home)
+    oca_password_dir_path(sb_home, user_home)
+}
+
+priv fn t3_file_path(home: str, name: str) -> str {
+    let dir = t3_config_dir(home)
+    if dir.len() == 0 { "" } else { oca_join_path(dir, name) }
+}
+
+priv fn t3_read_nofollow(path: str) -> ConfigRead needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd)?
+    if !(meta.kind is std.sys.FileKind.File) || meta.len > T3_FILE_MAX { return ConfigRead.Failed }
+    let buf = std.bytes.Bytes.with_capacity(meta.len + 1)
+    let at: u64 = 0
+    while at < meta.len {
+        let n = std.sys.Fs.read_at(fd, at, meta.len - at, mut buf)?
+        if n == 0 { break () }
+        at = at + n
+    }
+    let text = std.bytes.to_str(buf.view_of()) ?? return ConfigRead.Failed
+    let out = ConfigRead.Text { text: text.clone() }
+    buf.zeroize()
+    out
+}
+
+/// Read one private file. A symlink, a folder, bad UTF-8 or an I/O error is `Failed`, never "missing".
+priv fn t3_read_file(home: str, name: str) -> ConfigRead needs { std.sys.Fs } {
+    let path = t3_file_path(home, name)
+    if path.len() == 0 { return ConfigRead.Failed }
+    try { t3_read_nofollow(path)? } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { ConfigRead.Missing } else { ConfigRead.Failed }
+    }
+}
+
+/// Make the config folder private before the first secret is written there.
+priv fn t3_prepare_dir(home: str) -> bool needs { std.sys.Fs } {
+    let dir = t3_config_dir(home)
+    dir.len() > 0 && oca_ensure_dir_0700(dir)
+}
+
+/// Replace a private file (`0600` temp file, then rename), or remove it when `text` is empty.
+priv fn t3_write_file(home: str, name: str, text: str) -> bool needs { Store } {
+    let path = t3_file_path(home, name)
+    if path.len() == 0 { return false }
+    if text.len() == 0 {
+        host_unlink_file(path)
+        return true
+    }
+    host_write_private_path(path, text)
+}
