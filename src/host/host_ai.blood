@@ -1,0 +1,122 @@
+/// Routes Ask AI by conversation. Each `ChatState` keeps the backend it started on; `t3_enabled` only
+/// picks the backend of a new one. AI Commands, Translator and adopted sessions always stay on OpenCode.
+namespace switchblade
+
+/// The backend a new Ask AI conversation starts on.
+priv fn app_ai_new_backend(st: LauncherState) -> AiBackend { if app_t3_on(st) { AiBackend.T3Code } else { AiBackend.OpenCode } }
+
+/// True for an Ask AI chat nothing was asked on yet, so it can still change backend.
+priv fn app_ai_chat_is_blank(st: LauncherState) -> bool {
+    st.chat.turns.len() == 0 && !st.chat.session_created && !ChatState.is_adopted(st.chat) && !app_ai_result_open(st)
+        && (st.chat.run_sid.len() == 0 || st.chat.backend is AiBackend.T3Code)
+}
+
+/// Point `chat` at `backend` with its own server status and saved model.
+priv fn app_ai_bind_chat(mut st: LauncherState, backend: AiBackend) {
+    st.chat.backend = backend
+    match backend {
+        AiBackend.T3Code => {
+            if st.chat.run_sid.len() == 0 { st.chat.run_sid = st.live.http.t3.alloc_sid() }
+            // Highlighted text is never attached to a T3 Code conversation.
+            if !st.chat.ctx.from_clipboard { st.chat.ctx = ContextAttachment.empty() }
+        }
+        AiBackend.OpenCode => st.chat.run_sid = ""
+    }
+    app_ai_sync_server(mut st)
+}
+
+/// Give a blank chat the backend new conversations use now.
+priv fn app_ai_claim_chat(mut st: LauncherState) {
+    let want = app_ai_new_backend(st)
+    if app_ai_chat_is_blank(st) && st.chat.backend != want { app_ai_bind_chat(mut st, want) }
+}
+
+/// Refresh the open chat's server status and saved model from the backend that owns it.
+priv fn app_ai_sync_server(mut st: LauncherState) {
+    if st.chat.backend is AiBackend.OpenCode {
+        st.chat.server = st.live.http.oc.status.clone()
+        st.chat.configured_model = st.overrides.ai_model.clone()
+        return ()
+    }
+    st.chat.server = t3_server_status(st.live.http.t3)
+    st.chat.configured_model = st.overrides.t3_model.clone()
+    if st.chat.picker.open {
+        st.chat.picker.items = oc_build_model_choices(st.chat.server, st.chat.picker.query)
+        if st.chat.picker.sel >= st.chat.picker.items.len() { st.chat.picker.sel = 0 }
+    }
+}
+
+/// T3 Code's connection and models in the shape the shared chat views read.
+priv fn t3_server_status(s: T3NetState) -> OcServerStatus {
+    let def = s.catalog.default_ref()
+    OcServerStatus {
+        backend_name: "T3 Code",
+        conn: match s.conn {
+            T3Conn.Offline => OcConnState.OfflineInstalled
+            T3Conn.AuthRequired | T3Conn.Disconnected | T3Conn.Authorizing => OcConnState.AuthRequired
+            T3Conn.Ready => if s.catalog.loaded && s.catalog.entries.len() == 0 { OcConnState.NoModels } else if s.catalog.loaded { OcConnState.Connected } else { OcConnState.Unknown }
+            T3Conn.Disconnecting => OcConnState.Unknown
+        },
+        endpoint: T3_ORIGIN,
+        models_loaded: s.catalog.loaded,
+        default_model: def.clone(),
+        default_model_name: s.catalog.label_for(def),
+        models: s.catalog.picker_models(),
+        omitted_models: s.catalog.omitted,
+        has_earlier_run: t3_uncertain_row(s.rows) is .Some,
+    }
+}
+
+/// Ask AI's Root subtitle names the backend that will answer.
+priv fn app_ai_sync_command(mut st: LauncherState) {
+    let subtitle = if app_t3_on(st) { "Quick answer from your T3 Code models" } else { "Quick read-only answer via OpenCode" }
+    for i in 0..st.catalog.cmds.len() { if st.catalog.cmds[i].action is SystemAction.OpenChat { st.catalog.cmds[i].subtitle = subtitle.clone() } }
+}
+
+/// Check before leaving Root or clearing a draft. T3 Code conversations can't take files or screenshots yet.
+priv fn app_ai_accepts_ask(mut st: LauncherState, now_ns: u64) -> bool {
+    if st.chat.attachments.len() == 0 || app_ai_result_open(st) { return true }
+    let backend = if app_ai_chat_is_blank(st) { app_ai_new_backend(st) } else { st.chat.backend }
+    if !(backend is AiBackend.T3Code) { return true }
+    app_set_toast(mut st, if st.chat.session_created { "Attachments aren't supported on T3 Code yet — press ${st.platform.mod_symbol()}J to continue in T3 Code" } else { "Attachments aren't supported on T3 Code yet" }, now_ns)
+    false
+}
+
+/// Let go of a conversation that is being replaced: stop and settle a T3 Code thread, delete an OpenCode session.
+priv fn app_ai_drop_session(mut st: LauncherState, host: HostHandle, backend: AiBackend, sid: str, now_ns: u64) needs { Http, Store } {
+    match backend {
+        AiBackend.OpenCode => app_oc_delete(mut st, host, sid)
+        AiBackend.T3Code => app_t3_detach(mut st, host, sid, false, now_ns)
+    }
+}
+
+/// After a disconnect, the open chat and any set-aside one start over on the backend that's left.
+priv fn app_ai_reset_t3_chats(mut st: LauncherState) {
+    if st.live.ai.stash is .Some(old) && old.backend is AiBackend.T3Code {
+        let next = ChatState.new(old.gen)
+        next.gen_read_failed = old.gen_read_failed
+        next.server = st.live.http.oc.status.clone()
+        next.configured_model = st.overrides.ai_model.clone()
+        st.live.ai.stash = .Some(next)
+    }
+    if st.chat.backend is AiBackend.T3Code { app_chat_start_over(mut st, st.chat.gen) }
+}
+
+/// The first Return on a T3 Code chat that can't answer yet: reconnect, or look for the server again.
+priv fn app_ai_t3_setup_action(mut st: LauncherState, now_ns: u64) -> bool {
+    match st.chat.server.conn {
+        OcConnState.AuthRequired => { app_t3_connect(mut st, now_ns); true }
+        OcConnState.OfflineInstalled | OcConnState.OfflineMissing | OcConnState.NoModels => {
+            st.live.t3.probe = true
+            app_set_toast(mut st, "Trying T3 Code again…", now_ns)
+            true
+        }
+        OcConnState.Unknown | OcConnState.Connected => false
+    }
+}
+
+/// Milliseconds until either backend has a timer due.
+@budget(max_heap_allocs: 0)
+priv fn app_ai_next_wait_ms(st: LauncherState, now_ns: u64) -> u64 {
+    std.num.min(app_oc_next_wait_ms(st.live.http, now_ns), app_t3_next_wait_ms(st, now_ns))
+}
