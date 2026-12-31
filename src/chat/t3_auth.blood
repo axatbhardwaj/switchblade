@@ -201,7 +201,7 @@ priv fn t3_sweep(mut s: T3NetState, mut out: Vec<T3Effect>) {
         s.detached.push(T3DetachedOp { op: T3Op {
             sid, phase: T3Phase.Stopping, grant_id: row.grant_id.clone(), request_id: row.request_id.clone(),
             thread_id: row.thread_id.clone(), run_id: row.run_id.clone(), prev_run_id: row.prev_run_id.clone(), link: row.link.clone(),
-            created_s: row.created_s, shared: row.shared, sent: true, acked: confirmed, lost: !confirmed,
+            created_s: row.created_s, runs: row.runs, sent: true, acked: confirmed, lost: !confirmed,
         } })
     }
     if changed {
@@ -244,6 +244,9 @@ priv fn t3_net_ask(mut s: T3NetState, ask: T3Ask, now: T3Clock) -> (bool, Vec<T3
     t3_put(mut s, op, false)
     (true, out)
 }
+
+/// The client is stopping this conversation's run.
+priv fn t3_net_stopping(s: T3NetState, sid: str) -> bool { t3_op_index(s, sid) is .Some(i) && s.ops[i].phase is T3Phase.Stopping }
 
 /// Why the newest question on a resting thread ended, or `None` while one is running or none was asked.
 priv fn t3_net_end(s: T3NetState, sid: str) -> Option<T3End> {
@@ -290,8 +293,8 @@ priv fn t3_net_stop(mut s: T3NetState, sid: str, now: T3Clock) -> Vec<T3Effect> 
 priv fn t3_detach_op(mut s: T3NetState, sid: str, dismiss: bool, now: T3Clock, mut out: Vec<T3Effect>) {
     let (op, _) = t3_take(mut s, sid, 0) ?? return ()
     if op.phase is T3Phase.Uncertain {
-        // A confirmed run the server dropped is still listed as active, and the sweep has yet to stop it.
-        let left_to_sweep = s.rows.any(|r: T3Row| -> bool { r.thread_id == op.thread_id && r.kind is T3RowKind.Active })
+        // A run the sweep can still prove is stopped by it, whatever the user does with the chat.
+        let left_to_sweep = s.rows.any(|r: T3Row| -> bool { r.thread_id == op.thread_id && (r.kind is T3RowKind.Active || r.kind is T3RowKind.PendingLaunch) })
         if dismiss && !left_to_sweep { t3_drop_row(mut s, op.sid, op.thread_id, mut out) } else { t3_orphan_row(mut s.rows, op.sid) }
         return ()
     }
