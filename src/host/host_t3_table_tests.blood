@@ -346,6 +346,7 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, w
     if act is T3Act.DeletedDisconnect && follow && x.gone && t3h_asked("And then?") > 0 && !st.live.t3.returned.contains("And then?") { bad.push("the refused follow-up is gone") }
     // A new thread knows nothing of the old one, so the chat doesn't show it above.
     if act is T3Act.DeletedReturn && !aside && !x.gone && st.chat.turns.len() > 1 { bad.push("a new thread shows the old one's questions") }
+    for text in ["Why?", "And then?", "Draft text"] { if std.text.split(st.live.t3.returned, text).len() > 2 { bad.push("$text waits twice") } }
     // --- the healthy server finishes it
     let t = after
     let quiet: u64 = 0
