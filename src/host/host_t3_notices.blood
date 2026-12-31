@@ -1,0 +1,38 @@
+/// What T3 Code has to tell the user. A message they have to act on stays until it was really on screen.
+namespace switchblade
+
+/// How long a message has to be up in the open panel to count as seen, and how long it is shown for that.
+priv const T3_SEEN_NS: u64 = 5_000_000_000
+priv const T3_SHOW_NS: u64 = 6_000_000_000
+
+/// Say `msg` in the footer. It is gone with the panel, so anything the user has to act on, or would miss, is also
+/// a desktop notification. Nobody can tell whether that one was seen, so a `must_act` message waits here too.
+priv fn app_t3_tell(mut st: LauncherState, host: HostHandle, msg: str, must_act: bool, now_ns: u64) needs { Notify } {
+    app_set_toast(mut st, msg, now_ns)
+    if !st.is_live() { return () }
+    if must_act && !st.live.t3.unseen.any(|m: str| -> bool { m == msg }) { st.live.t3.unseen.push(msg.clone()) }
+    if must_act || !st.visible { let _ = host_notify_timer(host, "Switchblade", msg) }
+}
+
+/// Show what still waits to be seen, one at a time and never over another message. Hidden, covered or cleared
+/// too early, it starts again. The record of an access nobody has on file goes with the last one.
+priv fn app_t3_show_unseen(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if st.live.t3.unseen.len() == 0 { return () }
+    let up = for i in 0..st.live.t3.unseen.len() { if st.visible && st.live.t3.unseen[i] == st.overlay.toast { break Option<u64>.Some(i) } } else { Option<u64>.None }
+    if up is .Some(i) && st.live.t3.shown_ns > 0 {
+        if now_ns < st.live.t3.shown_ns + T3_SEEN_NS { return () }
+        st.live.t3.shown_ns = 0
+        let seen = st.live.t3.unseen[i].clone()
+        st.live.t3.unseen.retain(|m: str| -> bool { m != seen })
+        if st.live.t3.unseen.len() == 0 {
+            let effs = t3_net_told(mut st.live.http.t3)
+            app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
+        }
+        return ()
+    }
+    st.live.t3.shown_ns = 0
+    if !st.visible || (up is .None && st.overlay.toast.len() > 0) { return () }
+    app_set_toast(mut st, st.live.t3.unseen[up ?? 0].clone(), now_ns)
+    st.overlay.toast_until_ns = now_ns + T3_SHOW_NS
+    st.live.t3.shown_ns = now_ns
+}
