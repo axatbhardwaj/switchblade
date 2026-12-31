@@ -1,0 +1,150 @@
+/// Messages the user has to act on: they stay until they were seen, and say what to do where the footer shows it.
+namespace switchblade
+
+/// Notifications that can't be delivered, like without a notification service.
+priv layer NotifyOut: Notify {
+    fn ask(host: HostHandle) { let _ = host }
+    fn timer(host: HostHandle, title: str, body: str) -> bool { let _ = host; let _ = title; let _ = body; false }
+    fn meetings_sync(host: HostHandle, tsv: str) -> bool { let _ = host; let _ = tsv; false }
+    fn hud_toast(host: HostHandle, msg: str, ttl_ms: u64) { let _ = host; let _ = msg; let _ = ttl_ms }
+    fn haptic(host: HostHandle, kind: HapticKind) { let _ = host; let _ = kind }
+    fn announce(host: HostHandle, msg: str) { let _ = host; let _ = msg }
+    fn set_menu_bar_title(host: HostHandle, title: str) { let _ = host; let _ = title }
+    fn set_menu_bar_meeting(host: HostHandle, line: str) { let _ = host; let _ = line }
+}
+
+test "a warning about a leftover access stays until it was really on screen" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, NotifyOut } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_told")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let home = resolve_store_home("/synthetic", tmp)
+            assert t3_prepare_dir(home) && t3_write_file(home, T3_REVOKE_FILE, t3_revokes_encode([], true))
+            // Started hidden, twice. Nobody sees a thing.
+            for _ in 0..2 {
+                let hidden = t3w_open(home, false)
+                hidden.visible = false
+                for i in 0..5u64 {
+                    t3w_tick(mut hidden, i * 2_000)
+                    app_clear_toast(mut hidden)
+                }
+                app_t3_shutdown(mut hidden, host)
+                assert t3_revokes_unanswered(std.sys.Fs.read_text(t3_file_path(home, T3_REVOKE_FILE))?)
+            }
+            // Started hidden and opened later. Another message covers it at first.
+            let st = t3w_open(home, false)
+            st.visible = false
+            t3w_tick(mut st, 0)
+            app_clear_toast(mut st)
+            st.visible = true
+            t3w_tick(mut st, 10_000)
+            assert st.overlay.toast.contains("Sharing & access")
+            t3w_tick(mut st, 10_050)
+            app_set_toast(mut st, "Something else", std.sys.Clock.now() + 10_100_000_000)
+            t3w_tick(mut st, 10_200)
+            assert st.overlay.toast == "Something else" && t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Text { .. }
+            app_clear_toast(mut st)
+            t3w_tick(mut st, 14_000)
+            assert st.overlay.toast.contains("Sharing & access")
+            assert app_t3_next_wait_ms(st, std.sys.Clock.now() + 14_000_000_000) <= 5_000
+            // Hidden before it was up long enough, then opened again. The time in between doesn't count.
+            st.visible = false
+            t3w_tick(mut st, 14_500)
+            t3w_tick(mut st, 19_100)
+            st.visible = true
+            t3w_tick(mut st, 19_200)
+            assert t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Text { .. } && st.live.t3.unseen.len() == 1
+            app_clear_toast(mut st)
+            st.visible = true
+            t3w_tick(mut st, 20_000)
+            assert st.overlay.toast.contains("Sharing & access")
+            t3w_tick(mut st, 25_100)
+            app_clear_toast(mut st)
+            t3w_tick(mut st, 25_200)
+            assert st.overlay.toast == "" && t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Missing
+            app_t3_shutdown(mut st, host)
+        }
+    }
+}
+
+test "a disconnect with nothing to revoke is still said after a restart nobody saw" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, NotifyOut } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_lost")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = resolve_store_home("/synthetic", tmp)
+            t3w_settings_on(home)
+            let st = t3w_open(home, true)
+            assert st.live.http.t3.conn == T3Conn.AuthRequired
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            t3w_tick(mut st, 0)
+            assert st.overlay.toast.contains("Sharing & access") && !load_override_store(home).t3_enabled
+            app_t3_shutdown(mut st, host)
+            for seen in [false, true] {
+                let next = t3w_open(home, false)
+                t3w_tick(mut next, 0)
+                assert next.overlay.toast.contains("Sharing & access")
+                if seen { t3w_tick(mut next, 5_100) }
+                app_t3_shutdown(mut next, host)
+            }
+            assert t3_read_file(home, T3_REVOKE_FILE) is ConfigRead.Missing
+        }
+    }
+}
+
+test "what to do fits the footer, however long the reason after it is" {
+    provide { std.sys.Host, AppTest } {
+        provide { TextMeasure.Proportional } {
+            for start in ["Check", "Revoke Switchblade in"] { for mode in [ViewMode.Root, ViewMode.Chat, ViewMode.Settings] {
+                let act = "$start T3 Code → Settings → Sharing & access."
+                let msg = "$act Something couldn't be read, stored or given back, and this is why it matters"
+                let st = t3t_launcher(mode)
+                st.panel.glass.backdrop = GlassBackdrop.Auto
+                st.platform = Platform.Linux
+                st.overlay.toast = msg.clone()
+                let vs = LauncherViewState.new()
+                render_launcher(mut vs, st, FrameOptions { mode, headless: true, platform: Platform.Linux }, 1764590400, 1_000_000_000)
+                let run = vt_find_run(vs, msg) ?? { assert false; return () }
+                assert view_text_w(act, TYPE_UI, 1) <= vt_rect(run.rect).w
+            } }
+        }
+    }
+}
+
+test "every message about an access says what to do first" {
+    provide { std.sys.Host, AppTest } {
+        let st = t3t_launcher(ViewMode.Root)
+        for blocked in [false, true] { for saved in [false, true] { for end in [T3RevokeEnd.Queued, T3RevokeEnd.Missing] {
+            st.live.http.t3.grant_blocked = blocked
+            // Queued and saved, the revoke goes on by itself. That text is part of the spec.
+            if !blocked && saved && end is T3RevokeEnd.Queued { continue }
+            let msg = app_t3_disconnect_notice(st, end, saved)
+            assert msg.starts_with("Check T3 Code → Settings → Sharing & access.") || msg.starts_with("Revoke Switchblade in T3 Code → Settings → Sharing & access.")
+        } } }
+        st.live.http.t3.revokes = [T3Revoke { client_id: "client-1", access_token: "token-1" }]
+        st.live.http.t3.revokes_dirty = true
+        st.live.http.t3.grant_blocked = false
+        assert app_t3_disconnect_notice(st, T3RevokeEnd.Queued, true).starts_with("Revoke Switchblade in T3 Code → Settings → Sharing & access.")
+    }
+}
+
+test "a blank chat doesn't offer a sign-in that can't work here" {
+    provide { std.sys.Host, AppTest } {
+        for (why, says) in [(T3_MSG_REPLACED, "Restart Switchblade"), (T3_MSG_LOCKED, "Quit that one"), (T3_MSG_FOLDER, "private files")] {
+            let st = t3t_launcher(ViewMode.Chat)
+            st.live.http.t3.conn = T3Conn.Disconnected
+            app_ai_sync_server(mut st)
+            assert chat_t3_empty_state(st.chat.server, "↵").hint_label == "Reconnect"
+            st.live.t3.home = ""
+            st.live.t3.refusal = why.clone()
+            app_ai_sync_server(mut st)
+            let empty = chat_t3_empty_state(st.chat.server, "↵")
+            assert empty.message.contains(says) && empty.hint_label == "Try Again" && chat_setup_action_label(st.chat) == "Try Again"
+        }
+    }
+}
