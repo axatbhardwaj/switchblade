@@ -32,7 +32,7 @@ priv fn t3_sync_row(mut s: T3NetState, op: T3Op, mut out: Vec<T3Effect>) {
         else { T3RowKind.PendingLaunch }
     let row = T3Row {
         grant_id: op.grant_id.clone(), kind, request_id: op.request_id.clone(), thread_id: op.thread_id.clone(),
-        prev_run_id: op.prev_run_id.clone(), run_id: op.run_id.clone(), link: op.link.clone(), created_s: op.created_s, sid: op.sid.clone(),
+        prev_run_id: op.prev_run_id.clone(), run_id: op.run_id.clone(), link: op.link.clone(), created_s: op.created_s, sid: op.sid.clone(), shared: op.shared,
     }
     let at = for i in 0..s.rows.len() { if s.rows[i].sid == op.sid { break Option<u64>.Some(i) } } else { Option<u64>.None }
     if at is .Some(i) { s.rows[i] = row } else { s.rows.push(row) }
@@ -48,8 +48,8 @@ priv fn t3_drop_row(mut s: T3NetState, sid: str, thread_id: str, mut out: Vec<T3
 // --- Transitions ---
 
 priv fn t3_resolve_pill(mut s: T3NetState, mut op: T3Op) {
-    if !op.pill { return () }
-    op.pill = false
+    if op.pill.len() == 0 { return () }
+    op.pill = ""
     t3_push_chat(mut s, op.sid, OcEvent.Tool { state: ToolState.Done, call_id: "t3_approval:${op.run_id}", name: T3_PILL_RESOLVED })
 }
 
@@ -275,7 +275,10 @@ priv fn t3_drive(mut s: T3NetState, mut op: T3Op, detached: bool, now: T3Clock, 
             // Run-scoped on purpose: a `stop` flag would end whatever else runs on the thread.
             else { t3_send(mut s, mut op, T3WireKind.Interrupt, "t3_thread_interrupt", "{${t3_run_args(op)}}", mut out) }
         } else if op.lost { t3_resolve_launch(mut s, mut op, mut out) }
-        T3Phase.Idle => if detached { t3_send(mut s, mut op, T3WireKind.Settle, "t3_thread_organize", "{\"threadId\":${jstr(op.thread_id)},\"action\":\"settle\"}", mut out) }
+        T3Phase.Idle => if detached && op.shared {
+            t3_drop_row(mut s, op.sid, "", mut out)
+            op.done = true
+        } else if detached { t3_send(mut s, mut op, T3WireKind.Settle, "t3_thread_organize", "{\"threadId\":${jstr(op.thread_id)},\"action\":\"settle\"}", mut out) }
         T3Phase.Uncertain => ()
     }
 }
@@ -467,10 +470,10 @@ priv fn t3_give_up_launch(mut s: T3NetState, mut op: T3Op, detached: bool, now: 
         op.done = true
         return ()
     }
-    s.sweep_due_ns = now.ns + T3_PRUNE_AFTER_S.to_u64() * 1_000_000_000
     if op.phase is T3Phase.Stopping { t3_mark_uncertain(mut s, mut op, detached, mut out) } else {
         t3_fail(mut s, mut op, 0, "T3 Code didn't confirm this question")
     }
+    s.sweep_due_ns = now.ns + T3_PRUNE_AFTER_S.to_u64() * 1_000_000_000
     t3_orphan_row(mut s.rows, op.sid)
     op.done = true
 }
@@ -499,7 +502,12 @@ priv fn t3_on_find_run(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached
     let value = match reply {
         T3Reply.Data { value } => value
         T3Reply.Failure { .. } => { t3_mark_uncertain(mut s, mut op, detached, mut out); return () }
-        _ => { if !t3_back_off(mut op, now) { t3_mark_uncertain(mut s, mut op, detached, mut out) }; return () }
+        _ => {
+            if t3_back_off(mut op, now) { return () }
+            // The first run can still be proven once the server is back.
+            if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, detached) } else { t3_mark_uncertain(mut s, mut op, detached, mut out) }
+            return ()
+        }
     }
     if json_get(value, "recentRuns") is .Some(std.json.Value.List { items }) {
         for ri in 0..items.len() {
@@ -508,6 +516,7 @@ priv fn t3_on_find_run(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached
             let rid = json_str(run, "runId")
             if json_u64(run, "ordinal", 0) != 1 || !t3_id_ok(rid) { continue }
             op.run_id = rid
+            op.shared = items.len() > 1
             t3_confirm(mut s, mut op, mut out)
             if op.phase is T3Phase.Stopping && t3_is_terminal(json_str(run, "status")) { t3_stopped(mut s, mut op, t3_end_of(json_str(run, "status")), mut out) }
             return ()
