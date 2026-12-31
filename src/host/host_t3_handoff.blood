@@ -55,6 +55,14 @@ priv fn app_t3_keep_unsent(mut st: LauncherState) {
     st.live.t3.returned = std.text.join(kept, " ")
 }
 
+/// What is being written in an open T3 Code chat was meant for T3 Code, so it waits for the next one too.
+priv fn app_t3_keep_draft(mut st: LauncherState) {
+    if !(st.mode is ViewMode.Chat) || !(st.chat.backend is AiBackend.T3Code) || std.text.trim(st.query).len() == 0 { return () }
+    st.live.t3.returned = if st.live.t3.returned.len() > 0 { "${st.live.t3.returned} ${st.query}" } else { st.query.clone() }
+    app_chat_clear_composer(mut st)
+    st.live.http.t3.events.push(T3Event.Notice { msg: "T3 Code is off. What you typed is kept for it", act: false })
+}
+
 /// Open in T3 Code: hand the thread to the user, by browser or by copied link. If neither works, keep it.
 priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.is_live() {
