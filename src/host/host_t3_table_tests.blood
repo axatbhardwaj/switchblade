@@ -103,7 +103,113 @@ priv fn t3h_keeps(st: LauncherState, text: str) -> bool needs { HttpSimControl }
     st.live.ai.stash is .Some(c) && (c.held_prompt.contains(text) || c.turns.any(|t: ChatTurn| -> bool { t.user_prompt.contains(text) }))
 }
 
-priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act) -> Vec<str> needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+/// Just past the two minutes one question may take.
+priv const T3H_PAST_LIMIT_NS: u64 = 121_000_000_000
+
+priv fn t3h_wait(mut st: LauncherState, host: HostHandle, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } { for i in 1..4u64 { app_t3_tick(mut st, host, now + i * 500_000_000) } }
+
+/// The action itself. False when it doesn't apply to this conversation.
+priv fn t3h_do(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mut x: T3Table, card: T3Card, aside: bool, act: T3Act, now: u64, mut bad: Vec<str>) -> bool needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let follow = card is T3Card.Held || card is T3Card.WaitingSend || card is T3Card.NotSent
+    match act {
+        T3Act.Nothing => ()
+        T3Act.Return => app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        T3Act.ReturnTwice => {
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            app_t3_tick(mut st, host, now)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        }
+        T3Act.Draft => app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        T3Act.Esc => app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, now)
+        T3Act.Handoff => if !aside { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) }
+        T3Act.HandoffFails => if !aside { provide { StoreReadOnly } { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) } }
+        T3Act.New => app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+        T3Act.Continue => {
+            if !aside { return false }
+            app_ai_continue_in_chat(mut st, host, now)
+        }
+        T3Act.ResultHandoff => {
+            if !aside { return false }
+            app_chat_graduate(mut st, host)
+        }
+        T3Act.Dismiss => {
+            if !aside { return false }
+            app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+        }
+        T3Act.Translate => {
+            st.query = "bonjour"
+            app_tr_translate(mut st, host, now, false)
+        }
+        T3Act.Connect => app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, now)
+        T3Act.Disconnect => app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+        T3Act.Close => app_hide(mut st, host)
+        T3Act.AuthLost => if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return false }
+        T3Act.SigningIn => {
+            if aside || !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return false }
+            let turns = st.chat.turns.len()
+            let sid = ChatState.session_id(st.chat)
+            let failed = st.chat.phase is ChatPhase.Failed
+            for _ in 0..2 {
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+                app_t3_tick(mut st, host, now)
+                if failed && !(st.live.http.t3.conn is T3Conn.Authorizing) && (HttpSimControl.refused() == 0 || !st.overlay.toast.contains("busy")) { bad.push("Return didn't start the sign-in") }
+            }
+            if st.chat.turns.len() != turns || ChatState.session_id(st.chat) != sid { bad.push("signing in changed the conversation") }
+        }
+        T3Act.EscReturn => {
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, now)
+            app_t3_tick(mut st, host, now)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        }
+        T3Act.OutageDisconnect => {
+            for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+        }
+        T3Act.OutageReturn => {
+            for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        }
+        // The picker's own request fails while the question is still on its way.
+        T3Act.BusyPicker => {
+            if aside { return false }
+            st.live.t3.probe = true
+            app_t3_tick(mut st, host, now)
+            x.order = T3Order.Newest
+            if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(503, "{}", "")), now) { return false }
+            x.order = T3Order.Oldest
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+        }
+        T3Act.TimeLimit => app_t3_tick(mut st, host, now + T3H_PAST_LIMIT_NS)
+        T3Act.AskFromRoot => {
+            if aside || card is T3Card.Blank { return false }
+            app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
+            if st.visible { return false }
+            app_summon(mut st, mut vs, host, now)
+            app_set_query_plain(mut st, "? Something new")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            if follow && !st.query.contains("And then?") { bad.push("asking from Root lost the returned text") }
+            if t3h_asked("Something new") > 1 || st.chat.turns.len() != 1 { bad.push("the Root question went wrong") }
+        }
+        T3Act.DisconnectAsk => {
+            if aside { return false }
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+            app_t3_tick(mut st, host, now)
+            st.query = "Something new"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            if st.live.http.t3.conn is T3Conn.Disconnecting && st.query != "Something new" { bad.push("a question asked while disconnecting left the composer") }
+        }
+        T3Act.AuthLostDisconnect => {
+            if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return false }
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+        }
+        T3Act.Offline => {
+            for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
+        }
+    }
+    true
+}
+
+priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act, world: T3World) -> Vec<str> needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     HttpSimControl.reset()
     let bad: Vec<str> = []
     let host = HostHandle { raw: 0 }
@@ -147,105 +253,29 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act) -
     let first = t3h_asked("Why?")
     let draft = act is T3Act.Handoff || act is T3Act.HandoffFails || act is T3Act.Draft
     if draft { st.query = "Draft text" }
-    match act {
-        T3Act.Nothing => ()
-        T3Act.Return => app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-        T3Act.ReturnTwice => {
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-            app_t3_tick(mut st, host, now)
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+    let after = if act is T3Act.TimeLimit { now + T3H_PAST_LIMIT_NS } else { now }
+    let applies = match world {
+        T3World.Healthy => t3h_do(mut st, mut vs, host, mut x, card, aside, act, now, mut bad)
+        T3World.PoolFull => {
+            HttpSimControl.set_reject_sends(true)
+            let ok = t3h_do(mut st, mut vs, host, mut x, card, aside, act, now, mut bad)
+            t3h_wait(mut st, host, after)
+            HttpSimControl.set_reject_sends(false)
+            ok
         }
-        T3Act.Draft => app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-        T3Act.Esc => app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, now)
-        T3Act.Handoff => if !aside { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) }
-        T3Act.HandoffFails => if !aside { provide { StoreReadOnly } { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) } }
-        T3Act.New => app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
-        T3Act.Continue => {
-            if !aside { return [] }
-            app_ai_continue_in_chat(mut st, host, now)
+        T3World.DiskFull => provide { StoreFull } {
+            let ok = t3h_do(mut st, mut vs, host, mut x, card, aside, act, now, mut bad)
+            t3h_wait(mut st, host, after)
+            ok
         }
-        T3Act.ResultHandoff => {
-            if !aside { return [] }
-            app_chat_graduate(mut st, host)
-        }
-        T3Act.Dismiss => {
-            if !aside { return [] }
-            app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
-        }
-        T3Act.Translate => {
-            st.query = "bonjour"
-            app_tr_translate(mut st, host, now, false)
-        }
-        T3Act.Connect => app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, now)
-        T3Act.Disconnect => app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
-        T3Act.Close => app_hide(mut st, host)
-        T3Act.AuthLost => if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return [] }
-        T3Act.SigningIn => {
-            if aside || !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return [] }
-            let turns = st.chat.turns.len()
-            let sid = ChatState.session_id(st.chat)
-            let failed = st.chat.phase is ChatPhase.Failed
-            for _ in 0..2 {
-                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-                app_t3_tick(mut st, host, now)
-                if failed && !(st.live.http.t3.conn is T3Conn.Authorizing) { bad.push("Return didn't start the sign-in") }
-            }
-            if st.chat.turns.len() != turns || ChatState.session_id(st.chat) != sid { bad.push("signing in changed the conversation") }
-        }
-        T3Act.EscReturn => {
-            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, now)
-            app_t3_tick(mut st, host, now)
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-        }
-        T3Act.OutageDisconnect => {
-            for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
-            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
-        }
-        T3Act.OutageReturn => {
-            for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-        }
-        // The picker's own request fails while the question is still on its way.
-        T3Act.BusyPicker => {
-            if aside { return [] }
-            st.live.t3.probe = true
-            app_t3_tick(mut st, host, now)
-            x.order = T3Order.Newest
-            if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(503, "{}", "")), now) { return [] }
-            x.order = T3Order.Oldest
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-        }
-        T3Act.TimeLimit => {
-            app_t3_tick(mut st, host, now + 121_000_000_000)
-            st.live.t3.anchor.ns = now
-        }
-        T3Act.AskFromRoot => {
-            if aside || card is T3Card.Blank { return [] }
-            app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
-            if st.visible { return [] }
-            app_summon(mut st, mut vs, host, now)
-            app_set_query_plain(mut st, "? Something new")
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-            if follow && !st.query.contains("And then?") { bad.push("asking from Root lost the returned text") }
-            if t3h_asked("Something new") > 1 || st.chat.turns.len() != 1 { bad.push("the Root question went wrong") }
-        }
-        T3Act.DisconnectAsk => {
-            if aside { return [] }
-            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
-            app_t3_tick(mut st, host, now)
-            st.query = "Something new"
-            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
-            if st.live.http.t3.conn is T3Conn.Disconnecting && st.query != "Something new" { bad.push("a question asked while disconnecting left the composer") }
-        }
-        T3Act.AuthLostDisconnect => {
-            if !t3h_answer(mut st, mut vs, host, mut x, .Some(t3t_http(401, "{}", "")), now) { return [] }
-            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
-        }
-        T3Act.Offline => {
-            for _ in 0..5 { let _ = t3h_answer(mut st, mut vs, host, mut x, .Some(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }), now) }
+        T3World.ClockBack | T3World.ClockAhead => provide { T3WallMoved(if world is T3World.ClockBack { -3_600 } else { 31 * 86_400 }, std.sys.Clock.wall()) } {
+            let ok = t3h_do(mut st, mut vs, host, mut x, card, aside, act, now, mut bad)
+            t3h_wait(mut st, host, after)
+            ok
         }
     }
-    app_t3_tick(mut st, host, now)
+    if !applies { return [] }
+    app_t3_tick(mut st, host, after)
     if act is T3Act.Handoff && !aside && !st.visible {
         // Come back later through Root, the way anyone would.
         app_summon(mut st, mut vs, host, now)
@@ -261,7 +291,7 @@ priv fn t3h_cell(mut st: LauncherState, card: T3Card, aside: bool, act: T3Act) -
     if follow && !let_go && !t3h_keeps(st, "And then?") { bad.push("the follow-up is gone") }
     if draft && !t3h_keeps(st, "Draft text") { bad.push("the draft is gone") }
     // --- the healthy server finishes it
-    let t = now
+    let t = after
     let quiet: u64 = 0
     let rounds: u64 = 0
     let told = false
@@ -328,7 +358,7 @@ test "every conversation state survives every key, open or set aside" {
                         let st = t3t_launcher(ViewMode.Chat)
                         st.home = home.clone()
                         assert app_t3_claim(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
-                        let found = t3h_cell(mut st, T3H_CARDS[ci], aside, T3H_ACTS[ai])
+                        let found = t3h_cell(mut st, T3H_CARDS[ci], aside, T3H_ACTS[ai], T3World.Healthy)
                         app_t3_disown(mut st)
                         for b in found { broken.push("${t3h_card_name(T3H_CARDS[ci])}${if aside { " (aside)" } else { "" }} / ${t3h_act_name(T3H_ACTS[ai])}: $b") }
                     }
