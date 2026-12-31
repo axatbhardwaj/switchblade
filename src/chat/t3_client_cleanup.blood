@@ -60,6 +60,7 @@ priv fn t3_forget_thread(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>
         s.ops[i].thread_id = ""
         s.ops[i].link = ""
         s.ops[i].acked = false
+        s.events.push(T3Event.Uncertain { sid: s.ops[i].sid.clone() })
     } }
     t3_drop_row(mut s, "", id, mut out)
 }
