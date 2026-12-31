@@ -149,3 +149,115 @@ test "a stop the time limit starts shows Stopping, open or set aside" {
         }
     }
 }
+
+test "a question asked while T3 Code disconnects stays where it was typed" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for underway in [false, true] { for route in ["Root return", "Root tab", "chat"] {
+                HttpSimControl.reset()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(if route == "chat" { ViewMode.Chat } else { ViewMode.Root })
+                app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+                if underway { app_t3_tick(mut st, host, now) }
+                st.query = if route == "chat" { "new question" } else { "? new question" }
+                app_handle_key(mut st, mut vs, host, if route == "Root tab" { KEY_TAB } else { KEY_RETURN }, 0, now)
+                assert st.query.contains("new question") && st.overlay.toast.contains("disconnecting") && st.chat.turns.len() == 0
+                app_t3_tick(mut st, host, now)
+                t3t_raw_reply(mut st, mut vs, host, "token=synthetic-token", 200, "")
+                assert !st.overrides.t3_enabled && st.query.contains("new question")
+            } }
+        }
+    }
+}
+
+test "a waiting follow-up goes out as soon as its run stops, even under an AI Command result" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for stopped in [true, false] {
+                HttpSimControl.reset()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                app_chat_submit(mut st, host, "And then?", now)
+                app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_interrupt", if stopped { t3t_status("run-1", "interrupted") } else { "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"run_not_found\",\"message\":\"\"}" })
+                app_t3_tick(mut st, host, now)
+                assert t3h_asked("And then?") == 1 && ChatState.last_assistant_text(st.chat) == "Fixed." && st.chat.backend == AiBackend.OpenCode
+                assert t3t_bodies().any(|b: str| -> bool { b.contains("And then?") && b.contains(if stopped { "t3_thread_send" } else { "t3_thread_launch" }) })
+                app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+                assert st.chat.backend == AiBackend.T3Code && st.chat.held_prompt == "" && st.chat.turns[st.chat.turns.len() - 1].user_prompt == "And then?"
+                app_t3_tick(mut st, host, now)
+                assert t3h_asked("And then?") == 1
+            }
+        }
+    }
+}
+
+test "text still waiting when T3 Code disconnects comes back with the next T3 Code chat" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for aside in [false, true] {
+                HttpSimControl.reset()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                app_chat_submit(mut st, host, "And then?", now)
+                if aside { app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now) }
+                app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+                app_t3_tick(mut st, host, now)
+                assert st.live.t3.returned == "And then?" && t3h_asked("And then?") == 0
+            }
+        }
+    }
+}
+
+test "a model choice that can't be saved says so" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, StoreReadOnly } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_handle_key(mut st, mut vs, host, 'm', MOD_CMD, now)
+            app_chat_picker_set_query(mut st, "codex high")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            assert st.overrides.t3_model == "codex/example-codex#high" && st.overlay.toast.contains("couldn't be saved")
+        }
+    }
+}
+
+test "replacing a chat says when a waiting question goes with it" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for waiting in [true, false] { for route in ["new", "clip", "adopt"] {
+                HttpSimControl.reset()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                if waiting { app_chat_submit(mut st, host, "And then?", now) }
+                match route {
+                    "new" => app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+                    "clip" => {
+                        ClipboardHistory.set_recording(mut st.clipboard, true)
+                        assert ClipboardHistory.record(mut st.clipboard, T3T_CLIP, now_epoch_s())
+                        app_clip_ask_ai(mut st, mut vs, host, 0, now)
+                    }
+                    _ => app_adopt_oc_session(mut st, mut vs, host, "ses_example_1", "Example", "", OcStatus.Idle.code(), now)
+                }
+                app_t3_tick(mut st, host, now)
+                assert st.overlay.toast.contains("was dropped") == waiting && t3h_asked("And then?") == 0
+            } }
+        }
+    }
+}
