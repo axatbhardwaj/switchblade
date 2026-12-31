@@ -14,9 +14,9 @@ static void t3_oauth_wake(void *ctx) {
     }
 }
 
-// Copy the finished record, or nothing when it does not fit.
-static uint64_t t3_oauth_put(uint8_t *buf, uint64_t cap, const char *rec, int len) {
-    if (len <= 0 || (uint64_t)len > cap) return 0uLL;
+// Copy the finished record, or nothing when it was cut short or does not fit.
+static uint64_t t3_oauth_put(uint8_t *buf, uint64_t cap, const char *rec, size_t rec_cap, int len) {
+    if (len <= 0 || (size_t)len >= rec_cap || (uint64_t)len > cap) return 0uLL;
     memcpy(buf, rec, (size_t)len);
     return (uint64_t)len;
 }
@@ -32,7 +32,7 @@ uint64_t switchblade_mac_t3_oauth_start(uint64_t host, uint64_t timeout_ms, uint
         SbLoopbackParams p = sb_loopback_params(g_t3_oauth);
         char rec[192];
         int len = snprintf(rec, sizeof(rec), "%u\t%s\t%s\t%s", (unsigned)p.port, p.state, p.challenge, p.verifier);
-        n = t3_oauth_put(buf, cap, rec, len);
+        n = t3_oauth_put(buf, cap, rec, sizeof(rec), len);
         explicit_bzero(rec, sizeof(rec));
         if (n == 0uLL) {
             sb_loopback_close(g_t3_oauth);
@@ -61,7 +61,7 @@ uint64_t switchblade_mac_t3_oauth_poll(uint64_t host, uint8_t *buf, uint64_t cap
             case SB_LOOPBACK_TIMEOUT:     len = snprintf(rec, sizeof(rec), "T"); break;
             case SB_LOOPBACK_FAILED:      len = snprintf(rec, sizeof(rec), "F"); break;
         }
-        n = t3_oauth_put(buf, cap, rec, len);
+        n = t3_oauth_put(buf, cap, rec, sizeof(rec), len);
         explicit_bzero(rec, sizeof(rec));
         explicit_bzero(&res, sizeof(res));
     }
