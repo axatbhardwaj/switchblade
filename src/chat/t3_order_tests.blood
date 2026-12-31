@@ -1,0 +1,147 @@
+/// Order matters: pages where runs interleave, replies that arrive after a newer session began, and threads
+/// the user already works in. Synthetic wire replies only.
+namespace switchblade
+
+/// One thread's history, oldest first: two runs taking turns. `run-1` is ours.
+priv const T3O_ITEMS: Vec<(str, str, str)> = [
+    ("run-0", "user_message", "before"), ("run-0", "assistant_message", "not ours"), ("run-1", "user_message", "Why?"),
+    ("run-1", "assistant_message", "First"), ("run-7", "user_message", "desktop"), ("run-1", "assistant_message", "Second"),
+    ("run-7", "assistant_message", "not ours"), ("run-1", "assistant_message", "Third"), ("run-7", "user_message", "again"),
+]
+
+/// The page of at most `size` items that ends before position `before`, the way T3 Code pages backward.
+priv fn t3o_page(size: u64, before: u64, waiting_at: u64) -> str {
+    let end = std.num.min(before, T3O_ITEMS.len())
+    let from = if end > size { end - size } else { 0 }
+    let items: Vec<str> = []
+    for i in from..end {
+        let (run, kind, text) = T3O_ITEMS[i]
+        if waiting_at < T3O_ITEMS.len() && i == waiting_at { items.push("{\"itemId\":\"item-$i\",\"type\":\"approval_request\",\"status\":\"waiting\",\"runId\":\"run-1\",\"position\":$i}") }
+        else { items.push("{\"itemId\":\"item-$i\",\"type\":\"$kind\",\"runId\":\"$run\",\"position\":$i,\"text\":\"$text\"}") }
+    }
+    "{\"thread\":{\"pendingRequestCount\":1},\"earlierPosition\":${if from > 0 { "$from" } else { "null" }},\"items\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn t3o_before(body: str) -> u64 {
+    let args = json_get(json_get(json_parse(body) ?? std.json.Value.Null, "params") ?? std.json.Value.Null, "arguments") ?? std.json.Value.Null
+    json_u64(args, "beforePosition", 1_000)
+}
+
+test "an answer is complete however runs interleave and pages split" {
+    for size in 1..10u64 {
+        let s = t3t_ready()
+        let chat = t3t_chat()
+        let wait = t3t_running(mut s)
+        let open = t3t_sends(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40))
+        let pages: u64 = 0
+        while open.len() > 0 {
+            pages = pages + 1
+            assert open.len() == 1 && pages <= 9
+            open = t3t_sends(t3t_answer(mut s, open[0].0, t3o_page(size, t3o_before(open[0].1), 99), 40 + pages))
+        }
+        let _ = t3t_apply(mut s, mut chat, 60)
+        assert ChatState.last_assistant_text(chat) == "First\n\nSecond\n\nThird"
+        // The page holding something older than our own prompt is the last one read.
+        assert size != 1 || pages == 8
+    }
+}
+
+test "a waiting approval is found however runs interleave and pages split" {
+    for size in 1..10u64 { for at in [3u64, 5, 7] {
+        let s = t3t_ready()
+        let wait = t3t_running(mut s)
+        let open = t3t_sends(t3t_answer(mut s, wait, T3T_SLICE, 5_000))
+        let pages: u64 = 0
+        while pages < 10 && open.len() == 1 && open[0].1.contains("t3_thread_read") {
+            pages = pages + 1
+            open = t3t_sends(t3t_answer(mut s, open[0].0, t3o_page(size, t3o_before(open[0].1), at), 5_000 + pages))
+        }
+        assert s.ops[0].phase == T3Phase.NeedsApproval
+    } }
+}
+
+test "a late 404 from the old session leaves the new one alone" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    let probe: Vec<T3Effect> = []
+    t3_refresh_catalog(mut s, "", mut probe)
+    let (list, _) = t3t_call(probe, "orchestrator_capabilities")
+    let init = t3t_sends(t3_net_on_http(mut s, wait, t3t_http(404, "{}", ""), t3t_at(5_000)))
+    assert init.len() == 1 && init[0].1.contains("\"initialize\"")
+    let ready = t3t_sends(t3_net_on_http(mut s, init[0].0, t3t_http(200, "{\"jsonrpc\":\"2.0\",\"id\":${init[0].0},\"result\":{\"protocolVersion\":\"2025-06-18\"}}", "mcp-session-id=session-2\n"), t3t_at(5_010)))
+    assert ready.len() == 1
+    assert t3t_sends(t3_net_on_http(mut s, list, t3t_http(404, "{}", ""), t3t_at(5_020))).len() == 0 && s.session.id == "session-2"
+    let effs = t3_net_on_http(mut s, ready[0].0, t3t_http(202, "", ""), t3t_at(5_030))
+    assert t3t_sends(effs).len() == 2
+    for e in effs { if e is T3Effect.Send { spec, .. } { assert spec.headers.any(|h: HttpHeader| -> bool { h.name == "Mcp-Session-Id" && h.value == "session-2" }) } }
+}
+
+test "a thread the user already works in is let go, never settled" {
+    let s = t3t_ready()
+    let (launch, _) = t3t_call(t3t_ask(mut s, "Why?", 0), "t3_thread_launch")
+    let _ = t3_net_detach(mut s, T3T_SID, false, t3t_at(10))
+    let (list, _) = t3t_call(t3t_lose(mut s, launch, 20), "t3_thread_list")
+    let (find, _) = t3t_call(t3t_answer(mut s, list, "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}", 30), "t3_thread_read")
+    let next = t3t_sends(t3t_answer(mut s, find, "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"running\"},{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"completed\"}]}", 40))
+    assert next.len() == 0 && s.detached.len() == 0 && s.rows.len() == 0
+}
+
+test "a disconnect after an outage still stops the run before it revokes" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    let probe: Vec<T3Effect> = []
+    t3_refresh_catalog(mut s, "", mut probe)
+    let _ = wait
+    let _ = t3_net_on_http(mut s, t3t_sends(probe)[0].0, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(1_000))
+    assert s.conn == T3Conn.Offline && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Active
+    // The server is back, but nobody has asked it anything yet.
+    let init = t3t_sends(t3_net_disconnect(mut s, t3t_at(2_000)))
+    assert init.len() == 1 && init[0].1.contains("\"initialize\"")
+    let ready = t3t_sends(t3_net_on_http(mut s, init[0].0, t3t_http(200, "{\"jsonrpc\":\"2.0\",\"id\":${init[0].0},\"result\":{\"protocolVersion\":\"2025-06-18\"}}", "mcp-session-id=session-2\n"), t3t_at(2_010)))
+    let sent = t3t_sends(t3_net_on_http(mut s, ready[0].0, t3t_http(202, "", ""), t3t_at(2_020)))
+    assert sent.any(|b: (u64, str)| -> bool { b.1.contains("t3_thread_interrupt") && b.1.contains("\"runId\":\"run-1\"") }) && !sent.any(|b: (u64, str)| -> bool { b.1.starts_with("token=") })
+}
+
+test "a 404 that arrives after the new session is up is retried in it, without another handshake" {
+    let s = t3t_ready()
+    let probe: Vec<T3Effect> = []
+    t3_refresh_catalog(mut s, "", mut probe)
+    let (list, _) = t3t_call(probe, "orchestrator_capabilities")
+    s.session = T3Session { ready: true, id: "session-2", protocol: T3_PROTOCOL }
+    s.session_seq = s.session_seq + 1
+    let effs = t3_net_on_http(mut s, list, t3t_http(404, "{}", ""), t3t_at(10))
+    let _ = t3t_call(effs, "orchestrator_capabilities")
+    assert s.session.ready && s.session.id == "session-2"
+}
+
+test "a pill says what the run waits for now, even when one wait follows another" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let wait = t3t_running(mut s)
+    let (scan, _) = t3t_call(t3t_answer(mut s, wait, T3T_SLICE, 5_000), "t3_thread_read")
+    let (poll, _) = t3t_call(t3t_answer(mut s, scan, "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-1\",\"position\":9,\"status\":\"waiting\"}]}", 5_001), "t3_thread_wait")
+    let (again, _) = t3t_call(t3t_answer(mut s, poll, T3T_SLICE, 10_000), "t3_thread_read")
+    let since = s.ops[0].approval_ns
+    let _ = t3t_call(t3t_answer(mut s, again, "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"user_input_request\",\"runId\":\"run-1\",\"position\":12,\"status\":\"waiting\"}]}", 10_001), "t3_thread_wait")
+    let _ = t3t_apply(mut s, mut chat, 10_001)
+    assert ChatState.needs_permission(chat) && chat.tools.len() == 1 && chat.tools[0].name == T3_PILL_INPUT
+    // It is still one wait, so its ten minutes go on.
+    assert s.ops[0].phase == T3Phase.NeedsApproval && s.ops[0].approval_ns == since
+}
+
+test "a launch nobody can find is looked up once, then left for five minutes" {
+    let s = t3t_ready()
+    let (launch, _) = t3t_call(t3t_ask(mut s, "Why?", 0), "t3_thread_launch")
+    let _ = t3t_stop(mut s, 10)
+    let (list, _) = t3t_call(t3t_lose(mut s, launch, 20), "t3_thread_list")
+    let ms: u64 = 20
+    let lookups: u64 = 1
+    let open: Vec<u64> = [list]
+    while ms < 200_000 {
+        for w in open { let _ = t3t_answer(mut s, w, "{\"threads\":[]}", ms) }
+        ms = ms + 3_100
+        open = []
+        for (w, body) in t3t_sends(t3_net_tick(mut s, t3t_at(ms))) { if body.contains("t3_thread_list") { open.push(w); lookups = lookups + 1 } }
+    }
+    assert lookups == 4 && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.PendingLaunch
+}
