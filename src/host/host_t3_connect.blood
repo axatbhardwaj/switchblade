@@ -39,6 +39,14 @@ priv fn app_t3_start_connect(mut st: LauncherState, host: HostHandle, clock: T3C
         app_set_toast(mut st, "Couldn't make the Switchblade config folder private", clock.ns)
         return ()
     }
+    // The stored sign-in may be the only copy of the last one, so a new one can't replace it yet.
+    if app_t3_revoke_unsaved(st) {
+        app_t3_save_revokes(mut st)
+        if app_t3_revoke_unsaved(st) {
+            app_t3_tell(mut st, host, "Couldn't save the last sign-out. Check t3_pending_revoke.json in Switchblade's config folder", true, clock.ns)
+            return ()
+        }
+    }
     let grant_id = t3_random_id()
     let flow = if grant_id.len() > 0 { T3OAuth.start(host, T3_AUTH_TIMEOUT_MS) } else { Option<T3OAuthFlow>.None }
     match flow {
