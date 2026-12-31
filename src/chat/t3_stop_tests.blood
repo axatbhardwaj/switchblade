@@ -449,10 +449,11 @@ test "a sign-in still finishing can't undo a disconnect" {
         let token = t3t_sends(t3_net_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))
         assert token.len() == 1
         let effs = t3_net_disconnect(mut s, t3t_at(20))
-        assert effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == token[0].0 })
+        // The exchange isn't cut off: whatever it issues still has to be revoked.
+        assert !effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == token[0].0 })
         for (w, _) in t3t_sends(effs) { let _ = t3_net_on_http(mut s, w, t3t_http(200, "", ""), t3t_at(25)) }
         let _ = t3_net_on_http(mut s, token[0].0, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-late\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", ""), t3t_at(30))
-        assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.auth is .None
+        assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.auth is .None && s.revokes.len() == 1
         assert !s.events.any(|e: T3Event| -> bool { e is T3Event.Connected })
     }
 }
