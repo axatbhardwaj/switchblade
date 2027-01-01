@@ -107,3 +107,17 @@ test "programs Switchblade starts don't inherit the lock" {
         }
     }
 }
+
+test "a file that took the config folder's place keeps its mode" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.os.temp_dir("/tmp", "sb_t3_file")?
+        let tmp_cleanup = tmp.clone()
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+        let home = resolve_store_home("/synthetic", tmp)
+        let path = t3_config_dir(home)
+        let _ = try std.sys.Fs.remove_tree(path)
+        std.sys.Fs.write(path, std.bytes.of_str("not a folder"))?
+        let before = std.sys.Fs.lstat(path)?.mode
+        assert (try t3_hold_dir(home)) is .Err && std.sys.Fs.lstat(path)?.mode == before
+    }
+}
