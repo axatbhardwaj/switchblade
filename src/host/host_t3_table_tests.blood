@@ -123,6 +123,8 @@ priv fn t3h_wait(mut st: LauncherState, host: HostHandle, now: u64) needs { AppS
 /// The action itself. False when it doesn't apply to this conversation.
 priv fn t3h_do(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mut x: T3Table, card: T3Card, aside: bool, act: T3Act, now: u64, mut bad: Vec<str>) -> bool needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let follow = card is T3Card.Held || card is T3Card.WaitingSend || card is T3Card.NotSent
+    // The user acts on the last frame.
+    app_t3_note_drawn(mut st, vs, now)
     match act {
         T3Act.Nothing => ()
         T3Act.Return => app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
