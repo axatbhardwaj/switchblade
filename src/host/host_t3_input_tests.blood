@@ -11,19 +11,22 @@ test "holding New Thread or Open in T3 Code does it once" {
             for rows in 1..3u64 {
                 let st = t3t_launcher(ViewMode.Chat)
                 for i in 0..rows { st.live.http.t3.rows.push(T3Row { request_id: "sb-$i", ..lost.clone() }) }
-                app_t3_tick(mut st, host, now)
+                t3w_frame(mut st, mut vs, 0)
                 app_set_query_plain(mut st, "My draft")
                 app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
                 for _ in 0..20 { app_handle_key(mut st, mut vs, host, 'n', MOD_CMD | MOD_REPEAT, now) }
                 assert st.query == "My draft" && st.live.http.t3.rows.len() == rows - 1
                 // Pressed again, it is a new decision.
-                for _ in 0..rows { app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now) }
+                for _ in 0..rows {
+                    t3w_frame(mut st, mut vs, 0)
+                    app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+                }
                 assert st.query == "" && st.live.http.t3.rows.len() == 0
             }
             // Handing one chat over must not hand over the next one as well.
             let st = t3t_launcher(ViewMode.Chat)
             for i in 1..3u64 { st.live.http.t3.rows.push(T3Row { request_id: "sb-$i", thread_id: "thread-$i", run_id: "run-1", link: "$T3T_LINK-$i", ..lost.clone() }) }
-            app_t3_tick(mut st, host, now)
+            t3w_frame(mut st, mut vs, 0)
             app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
             for _ in 0..20 { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD | MOD_REPEAT, now) }
             assert st.live.http.t3.rows.len() == 1
