@@ -301,9 +301,9 @@ test "a handoff keeps the waiting follow-up and refreshes the hint" {
             let blank = t3t_launcher(ViewMode.Chat)
             blank.live.http.t3.rows = [T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Uncertain, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: T3T_LINK, created_s: 1 }]
             app_ai_sync_server(mut blank)
-            assert blank.chat.server.has_earlier_run
+            assert blank.chat.server.earlier_run is .Some
             provide { ShellFailTest } { app_handle_key(mut blank, mut vs, host, 'j', MOD_CMD, now) }
-            assert blank.visible && ClipboardSimControl.read_text() == T3T_LINK && !blank.chat.server.has_earlier_run
+            assert blank.visible && ClipboardSimControl.read_text() == T3T_LINK && blank.chat.server.earlier_run is .None
         }
     }
 }
