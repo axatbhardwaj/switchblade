@@ -98,8 +98,7 @@ priv fn t3_server_status(s: T3NetState) -> OcServerStatus {
         default_model_name: s.catalog.label_for(def),
         models: s.catalog.picker_models(),
         omitted_models: s.catalog.omitted,
-        has_earlier_run: t3_uncertain_row(s.rows) is .Some,
-        earlier_run_link: t3_uncertain_row(s.rows) is .Some(r) && t3_link_ok(r.link),
+        earlier_run: t3_uncertain_row(s.rows),
     }
 }
 
