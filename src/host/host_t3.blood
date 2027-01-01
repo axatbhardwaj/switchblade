@@ -253,17 +253,23 @@ priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
             T3Event.Notice { msg, act } => app_t3_tell(mut st, host, msg, act, now_ns)
         }
     }
-    app_t3_sync_stopping(mut st)
+    app_t3_sync_chats(mut st)
 }
 
-/// Stopping… shows exactly while the client stops a conversation's run, whoever started the stop.
-priv fn app_t3_sync_stopping(mut st: LauncherState) {
+/// What a chat shows about its run follows the client: Stopping…, a thread to open, and for a blank chat the run
+/// it points at, which can be lost long after its own chat was left.
+priv fn app_t3_sync_chats(mut st: LauncherState) {
     if !st.is_live() { return () }
     if st.chat.backend is AiBackend.T3Code {
         st.chat.stopping = t3_net_stopping(st.live.http.t3, ChatState.session_id(st.chat))
         let none = app_t3_nothing_to_open(st)
         if st.chat.server.nothing_to_open != none {
             st.chat.server.nothing_to_open = none
+            st.dirty = true
+        }
+        let run = t3_uncertain_row(st.live.http.t3.rows)
+        if run != st.chat.server.earlier_run {
+            st.chat.server.earlier_run = run
             st.dirty = true
         }
     }
@@ -494,7 +500,7 @@ priv fn app_t3_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) needs 
     let sid = ChatState.session_id(st.chat)
     let effs = t3_net_stop(mut st.live.http.t3, sid, clock)
     app_t3_run_effects(mut st, host, move effs, clock)
-    app_t3_sync_stopping(mut st)
+    app_t3_sync_chats(mut st)
 }
 
 /// Hand a conversation's thread to the detached table before its `ChatState` goes away.
@@ -510,7 +516,7 @@ priv fn app_t3_detach(mut st: LauncherState, host: HostHandle, sid: str, dismiss
 priv fn app_t3_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     if st.chat.backend is AiBackend.T3Code && st.is_live() {
         let sid = ChatState.session_id(st.chat)
-        if t3_net_is_spent(st.live.http.t3, sid) { app_t3_detach(mut st, host, sid, true, now_ns) } else if st.chat.turns.len() == 0 && t3_uncertain_row(st.live.http.t3.rows) is .Some(r) {
+        if t3_net_is_spent(st.live.http.t3, sid) { app_t3_detach(mut st, host, sid, true, now_ns) } else if st.chat.turns.len() == 0 && st.chat.server.earlier_run is .Some(r) {
             let effs: Vec<T3Effect> = []
             t3_forget_row(mut st.live.http.t3, r, mut effs)
             app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
