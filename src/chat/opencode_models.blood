@@ -70,8 +70,7 @@ pub struct OcServerStatus {
     pub backend_name: str = ""
     /// Models the server says it left out of `models`.
     pub omitted_models: u64 = 0
-    /// The run from an earlier chat that a blank one points at, because it may still be going. What the chat shows
-    /// and what its keys do is about this one.
+    /// The run from an earlier chat that a blank one points at, because it may still be going.
     pub earlier_run: Option<T3Row> = Option<T3Row>.None
     /// This chat has no confirmed thread to open yet.
     pub nothing_to_open: bool = false
