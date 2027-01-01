@@ -1,6 +1,9 @@
 /// Handing a T3 Code thread to the user, and the text Switchblade still holds for one.
 namespace switchblade
 
+/// The open chat has no link the server confirmed. Demo chats always have something to show.
+priv fn app_t3_nothing_to_open(st: LauncherState) -> bool { st.is_live() && !t3_link_ok(t3_net_link(st.live.http.t3, ChatState.session_id(st.chat))) }
+
 /// What the user typed for `chat` that never reached T3 Code, or "".
 priv fn app_t3_unsent_text(st: LauncherState, chat: ChatState) -> str {
     if !(chat.backend is AiBackend.T3Code) { return "" }
