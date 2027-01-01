@@ -71,6 +71,7 @@ priv fn app_ai_sync_server(mut st: LauncherState) {
     st.chat.server = t3_server_status(st.live.http.t3)
     st.chat.server.unusable = app_t3_unusable(st)
     st.chat.server.needs_restart = st.live.t3.replaced
+    st.chat.server.nothing_to_open = app_t3_nothing_to_open(st)
     st.chat.configured_model = st.overrides.t3_model.clone()
     if st.chat.picker.open {
         // A fresh list can reorder the rows. The highlighted model stays the highlighted one.
@@ -141,7 +142,7 @@ priv fn app_ai_accepts_ask(mut st: LauncherState, now_ns: u64) -> bool {
     }
     if st.mode is ViewMode.Root { st.chat.ctx = ContextAttachment.empty() }
     if st.chat.attachments.len() == 0 { return true }
-    app_set_toast(mut st, if st.chat.session_created { "$T3_TEXT_ONLY — press ${st.platform.mod_symbol()}J to continue in T3 Code" } else { T3_TEXT_ONLY }, now_ns)
+    app_set_toast(mut st, if st.chat.session_created { T3_TEXT_ONLY_THREAD } else { T3_TEXT_ONLY }, now_ns)
     false
 }
 
@@ -165,7 +166,8 @@ priv fn app_ai_reset_t3_chats(mut st: LauncherState) {
     if st.chat.backend is AiBackend.T3Code { app_chat_start_over(mut st, st.chat.gen) }
 }
 
-/// The first Return on a T3 Code chat that can't answer yet: reconnect, or look for the server again.
+/// Try Again and Reconnect on a T3 Code chat that can't answer yet, by button or by Return. Whatever is in the
+/// composer stays there. When the server came back meanwhile there is nothing left to do.
 priv fn app_ai_t3_setup_action(mut st: LauncherState, now_ns: u64) -> bool {
     if st.chat.server.unusable.len() > 0 {
         // The next tick tries to take over. Signing in stays a decision of its own.
