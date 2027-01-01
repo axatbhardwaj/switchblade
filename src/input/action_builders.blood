@@ -39,7 +39,7 @@ priv fn build_chat_actions(chat: ChatState) -> Vec<RowAction> {
     if chat.result_title.len() == 0 {
         out.push(act_make(RowActionKind.ChatSwitchModel, "Switch Model", "cpu", "⌘M"))
     }
-    if ChatState.is_adopted(chat) || chat.turns.len() > 0 || chat.session_created {
+    if chat_can_open(chat) {
         out.push(act_make(RowActionKind.ChatOpenInOpenCode, "Open in ${chat.server.display_name()}", "arrow.up.forward.app", "⌘J"))
     }
     if ChatState.is_adopted(chat) {
