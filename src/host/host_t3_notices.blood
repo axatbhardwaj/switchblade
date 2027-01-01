@@ -21,8 +21,11 @@ priv fn app_t3_unseen_up(st: LauncherState) -> Option<u64> {
     for i in 0..st.live.t3.unseen.len() { if st.live.t3.unseen[i] == st.overlay.toast { break Option<u64>.Some(i) } } else { Option<u64>.None }
 }
 
-/// A frame was drawn. Not every view has a footer, so only a frame that has the message in it counts.
+/// A frame was drawn. Keys and clicks that follow are about what it showed, whatever arrives before them.
 priv fn app_t3_note_drawn(mut st: LauncherState, vs: LauncherViewState, now_ns: u64) {
+    let run = if st.is_live() && st.visible && st.mode is ViewMode.Chat && !vs.card_open { chat_shown_run(st.chat) } else { Option<T3Row>.None }
+    if run != st.live.t3.shown_run { st.live.t3.shown_run = run }
+    // Not every view has a footer, so only a frame that has the message in it counts.
     if app_t3_unseen_up(st) is .None { return () }
     let there = !vs.card_open && vs.panel_h > PANEL_H - 0.5 && std.text.contains(bytes_into_str(vs.text), st.overlay.toast)
     if !there { st.overlay.feedback.drawn_ns = 0 } else if st.overlay.feedback.drawn_ns == 0 {
