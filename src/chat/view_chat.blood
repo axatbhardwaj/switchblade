@@ -554,6 +554,16 @@ priv fn chat_t3_empty_state(server: OcServerStatus, enter: str) -> EmptyState {
     }
 }
 
+/// A blank chat whose backend can't answer yet. Its main button sets that right, and sends nothing.
+priv fn chat_needs_setup(chat: ChatState) -> bool {
+    chat.result_title.len() == 0 && !ChatState.is_adopted(chat) && chat.turns.len() == 0 && oc_conn_needs_setup(chat.server.conn)
+}
+
+/// Open in T3 Code needs a thread the server confirmed. OpenCode opens any chat that has begun.
+priv fn chat_can_open(chat: ChatState) -> bool {
+    ChatState.is_adopted(chat) || ((chat.turns.len() > 0 || chat.session_created) && !chat.server.nothing_to_open)
+}
+
 priv fn chat_setup_action_label(chat: ChatState) -> str {
     if chat.backend is AiBackend.T3Code { return if chat.server.conn is OcConnState.AuthRequired && chat.server.unusable.len() == 0 { "Reconnect" } else { "Try Again" } }
     match chat.server.conn {
@@ -649,7 +659,6 @@ priv fn chat_emit_model_picker(mut vs: LauncherViewState, chat: ChatState, full_
 priv fn chat_emit_footer(mut vs: LauncherViewState, chat: ChatState, toast: str, full_clip: ui.Rect) needs { TextMeasure } {
     let send_lbl = if ChatState.is_adopted(chat) { "Steer" } else { "Send" }
     let is_result = chat.result_title.len() > 0
-    let is_empty_setup = !is_result && !ChatState.is_adopted(chat) && chat.turns.len() == 0 && oc_conn_needs_setup(chat.server.conn)
     let hints: Vec<FooterHint> = []
     if chat_file_picker_visible(chat) && chat.file_picker.items.len() > 0 {
         hints.push(FooterHint { label: "Attach", keys: ["↵"], primary: true })
@@ -662,7 +671,7 @@ priv fn chat_emit_footer(mut vs: LauncherViewState, chat: ChatState, toast: str,
             hints.push(FooterHint { label: "Retry", keys: ["↵"], primary: true })
         }
         hints.push(FooterHint { label: "Continue in Chat", keys: ["⇥"] })
-    } else if is_empty_setup {
+    } else if chat_needs_setup(chat) {
         if !chat.server.needs_restart { hints.push(FooterHint { label: chat_setup_action_label(chat), keys: ["↵"], primary: true }) }
         if !(chat.server.conn is OcConnState.AuthRequired) && chat.backend is AiBackend.OpenCode {
             hints.push(FooterHint { label: "Open Settings", keys: ["⌘", ","] })
@@ -670,7 +679,7 @@ priv fn chat_emit_footer(mut vs: LauncherViewState, chat: ChatState, toast: str,
     } else {
         hints.push(FooterHint { label: send_lbl, keys: ["↵"], primary: true })
         if ChatState.has_assistant_text(chat) { hints.push(FooterHint { label: "Paste", keys: ["⌘", "↵"] }) }
-        if ChatState.is_adopted(chat) || chat.turns.len() > 0 || chat.session_created {
+        if chat_can_open(chat) {
             hints.push(FooterHint { label: "Open in ${chat.server.display_name()}", keys: ["⌘", "J"] })
         }
     }
