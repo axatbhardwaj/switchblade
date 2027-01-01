@@ -475,6 +475,7 @@ test "after a restart a blank chat can open or dismiss a run it lost track of" {
                 let st = t3t_launcher(ViewMode.Chat)
                 st.live.http.t3.rows = [T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Uncertain, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: T3T_LINK, created_s: 1 }]
                 app_ai_sync_server(mut st)
+                t3w_frame(mut st, mut vs, 0)
                 assert chat_t3_empty_state(st.chat.server, "↵").hint_label == "Inspect"
                 app_handle_key(mut st, mut vs, host, key, MOD_CMD, now)
                 assert st.live.http.t3.rows.len() == 0 && st.visible == (key == 'n') && t3t_bodies().len() == 0
