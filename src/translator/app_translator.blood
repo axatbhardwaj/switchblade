@@ -243,7 +243,8 @@ priv fn app_tr_translate(mut st: LauncherState, host: HostHandle, now_ns: u64, a
     if st.live.translator.status == TrStatus.Translating && tr_matches_pending(st.live.translator, text) { return () }
     app_clear_toast(mut st)
     app_ai_cancel_paste(mut st, host)
-    app_chat_stop(mut st, host, now_ns)
+    // A T3 Code answer doesn't share OpenCode's wire, so it keeps going.
+    if st.chat.backend is AiBackend.OpenCode { app_chat_stop(mut st, host, now_ns) }
     st.live.translator.seq = st.live.translator.seq + 1
     st.live.translator.automatic = automatic
     st.live.translator.pending = req.clone()

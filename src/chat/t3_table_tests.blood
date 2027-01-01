@@ -1,0 +1,181 @@
+/// Every situation a T3 Code conversation can be in, against every user action, timer and server reply, then
+/// again with a second action on top. Situations come only from real calls and replies. A healthy fake server
+/// then finishes the story, once in this process and once after a restart from the ledger. Expected results
+/// are written out here and never ask the client's own rules. Synthetic data only.
+namespace switchblade
+
+/// Rules that hold after every single step.
+priv fn t3x_check(mut x: T3Table) {
+    let all: Vec<(T3Op, bool)> = []
+    for o in x.s.ops { all.push((o.clone(), false)) }
+    for d in x.s.detached { all.push((d.op.clone(), true)) }
+    let setup = x.s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Init || w.kind is T3WireKind.Initialized || w.kind is T3WireKind.Catalog || w.kind is T3WireKind.Search })
+    for (op, detached) in all {
+        let rests = !detached && (op.phase is T3Phase.Idle || op.phase is T3Phase.Uncertain)
+        let moving = op.retry_at_ns > 0 || (!op.sent && setup) || x.s.wires.any(|w: T3Wire| -> bool { w.id == op.wire })
+        if !rests && !moving { x.bad.push("an operation nobody will move again: ${t3x_phase_name(op.phase)}") }
+    }
+    // The server is the witness for what the client says became of the newest question.
+    for o in x.s.ops {
+        let on_its_way = x.s.wires.any(|w: T3Wire| -> bool { w.id == o.wire && w.sent && (w.kind is T3WireKind.Launch || w.kind is T3WireKind.Send) })
+        let ended = x.over || x.stopped || x.gone
+        match o.fate {
+            T3Fate.NotRun => if x.heard || on_its_way { x.bad.push("it says a question didn't run that may have") }
+            T3Fate.Maybe => ()
+            T3Fate.Unread | T3Fate.Answered | T3Fate.Ended => if !x.heard || !ended { x.bad.push("it says a question ended that didn't") }
+        }
+        if o.thread_id.len() == 0 && (o.link.len() > 0 || o.acked) { x.bad.push("a thread that is gone left something behind") }
+    }
+    if x.s.ops.len() > 1 { x.bad.push("one chat has two operations") }
+    for r in x.s.rows {
+        if r.sid.len() == 0 { continue }
+        let known = false
+        for (op, _) in all {
+            if op.sid != r.sid { continue }
+            known = true
+            // A launch nobody found a thread for has to stay where the sweep can look it up.
+            let want = if op.phase is T3Phase.Uncertain { T3RowKind.Uncertain } else if op.phase is T3Phase.Idle || op.acked || !op.sent { T3RowKind.Active } else if op.is_send { T3RowKind.PendingSend } else { T3RowKind.PendingLaunch }
+            if r.kind != want { x.bad.push("a row says ${r.kind.slug()} for ${t3x_phase_name(op.phase)}") }
+        }
+        if !known { x.bad.push("a row belongs to an operation that is gone") }
+    }
+}
+
+/// Let the healthy server answer everything until nothing has happened for a while.
+priv fn t3x_finish(mut x: T3Table) {
+    let quiet: u64 = 0
+    let steps: u64 = 0
+    while quiet < 5 && steps < 200 {
+        steps = steps + 1
+        if t3x_wire(x) is .Some {
+            t3x_good_one(mut x)
+            quiet = 0
+        } else {
+            quiet = quiet + 1
+            if x.s.conn is T3Conn.Offline {
+                let effs: Vec<T3Effect> = []
+                t3_refresh_catalog(mut x.s, "", mut effs)
+                t3x_sent(mut x, effs)
+            }
+            t3x_tick(mut x, 3_100)
+        }
+        t3x_check(mut x)
+    }
+    if steps >= 200 { x.bad.push("it never comes to rest") }
+}
+
+/// The only steps that may leave a thread uncertain: those that lose the proof of which run is ours. Asked
+/// before the step, with the request it answers.
+priv fn t3x_may_doubt(x: T3Table, input: T3In) -> bool {
+    let stopping = x.s.ops.any(|o: T3Op| -> bool { t3x_is_waiting(o) }) || x.s.detached.any(|d: T3DetachedOp| -> bool { t3x_is_waiting(d.op) })
+    let kind = if t3x_wire(x) is .Some(w) { w.kind } else { T3WireKind.Init }
+    match input {
+        // A stop, or a follow-up nobody answered, ran out of time.
+        T3In.Tick6 | T3In.Tick21 | T3In.Tick121 | T3In.Tick601 => stopping
+        T3In.OtherRun => kind is T3WireKind.Send || kind is T3WireKind.Wait || kind is T3WireKind.Interrupt || kind is T3WireKind.FindRun
+        T3In.Vague => kind is T3WireKind.Send || kind is T3WireKind.Interrupt || kind is T3WireKind.FindRun || (kind is T3WireKind.Wait && stopping)
+        T3In.Refused => kind is T3WireKind.Interrupt || kind is T3WireKind.FindRun || (kind is T3WireKind.Wait && stopping)
+        // Whether the follow-up ran is unknown.
+        T3In.TimedOut | T3In.Garbage => kind is T3WireKind.Send
+        // Losing the server, the sign-in or the session ends whatever else was open too.
+        T3In.NoSession | T3In.NoAuth | T3In.Dropped | T3In.Outage => x.s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Send && w.sent })
+        _ => false
+    }
+}
+
+priv fn t3x_is_waiting(o: T3Op) -> bool { o.phase is T3Phase.Stopping || (o.phase is T3Phase.Sending && o.sent) }
+
+/// One cell of the table. Returns every broken rule.
+priv fn t3x_cell(sit: T3Sit, detached: bool, input: T3In, second: T3In, order: T3Order, mut ran: u64) -> Vec<str> {
+    let x = t3x_build(sit)
+    x.order = order
+    t3x_check(mut x)
+    let asks = x.asks
+    let unsent = sit is T3Sit.LaunchUnsent || sit is T3Sit.SendUnsent
+    let doubt = sit is T3Sit.Uncertain
+    if detached { let _ = t3x_apply(mut x, T3In.Detach) }
+    let interrupts = x.interrupts
+    let forgotten = false
+    for step in [input, second] {
+        if step is T3In.Nothing { continue }
+        doubt = doubt || t3x_may_doubt(x, step)
+        // New Thread on an uncertain chat forgets its thread on purpose.
+        if step is T3In.Dismiss && x.s.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain }) { forgotten = true }
+        if !t3x_apply(mut x, step) { return [] }
+        t3x_check(mut x)
+    }
+    let user_asks: u64 = (if input is T3In.Ask { 1u64 } else { 0 }) + (if second is T3In.Ask { 1u64 } else { 0 }) + (if unsent { 1u64 } else { 0 })
+    ran = ran + 1
+    let let_go = detached
+    for step in [input, second] { if step is T3In.Ask || step is T3In.Detach || step is T3In.Dismiss || step is T3In.Release || step is T3In.Disconnect { let_go = true } }
+    let finished = sit is T3Sit.Reading || sit is T3Sit.Answered || sit is T3Sit.Unread || sit is T3Sit.SessionGone
+    // A restart right here: only the ledger survives.
+    let next = T3Table { s: t3t_ready(), ms: x.ms, run: x.run.clone(), started: x.started, over: x.over, stopped: x.stopped, released: x.released, desktop: x.desktop, mine: x.mine, order, gone: x.gone }
+    let sent_launch = x.asks > 0
+    // A launch still on its way reaches the server whether or not we live to hear about it.
+    if sent_launch && x.mine == 0 && !x.over { t3x_new_run(mut next) }
+    match t3_ledger_decode(t3_ledger_encode(x.s.rows)) {
+        .Some(rows) => next.s.rows = rows
+        .None => x.bad.push("the ledger can't be read back")
+    }
+    next.s.nonce = "after"
+    next.s.last_ok_ns = t3t_at(next.ms).ns
+    next.s.sweep_due_ns = 1
+    t3x_finish(mut next)
+    for b in next.bad { x.bad.push("after a restart: $b") }
+    if next.asks > 0 { x.bad.push("a restart asked a question") }
+    let linked = next.s.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain && t3_link_ok(r.link) })
+    if !next.over && !next.stopped && !next.gone && !next.released && sent_launch && !linked && !forgotten && !(sit is T3Sit.LaunchUnsent) { x.bad.push("a restart forgot a run") }
+    if next.started && !next.gone && (next.over || next.stopped) && !next.desktop && !next.released && !linked && !forgotten && x.settles + next.settles == 0 && x.s.rows.len() > 0 { x.bad.push("a restart never filed our thread away") }
+    // This process goes on.
+    let was_auth = x.s.conn is T3Conn.AuthRequired
+    t3x_finish(mut x)
+    if finished && !let_go && !x.gone {
+        let end = t3_net_fate(x.s, T3T_SID)
+        if end != .Some(T3Fate.Answered) && end != .Some(T3Fate.Unread) { x.bad.push("a finished run was forgotten") }
+        if x.interrupts > interrupts { x.bad.push("a finished run was interrupted") }
+    }
+    if x.asks > asks + user_asks { x.bad.push("a question went out more often than it was asked") }
+    if was_auth { return x.bad.clone() }
+    for op in x.s.ops { if !(op.phase is T3Phase.Idle || op.phase is T3Phase.Uncertain) { x.bad.push("the chat never comes to rest") } }
+    if x.s.detached.len() > 0 { x.bad.push("cleanup never ends") }
+    if x.started && !let_go && x.s.ops.len() == 0 { x.bad.push("the chat forgot a question that left") }
+    let disconnected = input is T3In.Disconnect || second is T3In.Disconnect
+    if disconnected && (!(x.s.conn is T3Conn.Disconnected) || x.s.grant.is_set()) { x.bad.push("the disconnect never finishes") }
+    if !disconnected && !(x.s.conn is T3Conn.Ready) { x.bad.push("the connection never comes back") }
+    let uncertain = x.s.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain })
+    if uncertain && !doubt { x.bad.push("a thread turned uncertain without a cause") }
+    // Without a sign-in, or when the server goes down during the disconnect, nothing can be stopped.
+    let cut_off = input is T3In.NoAuth || second is T3In.NoAuth || ((second is T3In.Dropped || second is T3In.Outage) && disconnected)
+    if x.started && !x.over && !x.stopped && !x.gone && !x.released && !doubt && !cut_off { x.bad.push("a run was left going") }
+    // A failed filing keeps its row for the next start. Forgetting it is what must not happen.
+    if x.started && !x.gone && (x.over || x.stopped) && x.s.rows.len() == 0 && x.s.ops.len() == 0 && !x.desktop && !x.released && !doubt && !forgotten && !cut_off && x.settles == 0 && !uncertain { x.bad.push("our thread was never filed away") }
+    x.bad.clone()
+}
+
+test "every situation, action and reply keeps T3 Code's rules, now and after a restart" {
+    provide { std.os.Libc } {
+        let broken: Vec<str> = []
+        let ran: u64 = 0
+        for si in 0..T3X_SITS.len() { for detached in [false, true] { for ii in 0..T3X_INPUTS.len() { for ki in 0..T3X_SECOND.len() { for order in [T3Order.Oldest, T3Order.Newest, T3Order.Alternate] {
+            for b in t3x_cell(T3X_SITS[si], detached, T3X_INPUTS[ii], T3X_SECOND[ki], order, mut ran) {
+                broken.push("${t3x_sit_name(T3X_SITS[si])}${if detached { " (detached)" } else { "" }} / ${t3x_in_name(T3X_INPUTS[ii])} / ${t3x_in_name(T3X_SECOND[ki])}: $b")
+            }
+        } } } } }
+        if broken.len() > 0 { let _ = std.os.eprint("${broken.len()} broken rules in $ran combinations\n") ?? () }
+        for i in 0..std.num.min(broken.len(), 400) { let _ = std.os.eprint("  ${broken[i]}\n") ?? () }
+        // Combinations that can't happen, like a reply with no request open, don't count.
+        assert broken.len() == 0 && ran > 30_000
+    }
+}
+
+test "each phase and each end is reachable, so none is missing from the table" {
+    for p in [T3Phase.Launching, T3Phase.Sending, T3Phase.Running, T3Phase.NeedsApproval, T3Phase.Reading, T3Phase.Stopping, T3Phase.Idle, T3Phase.Uncertain] {
+        let x = t3x_build(t3x_phase_sit(p))
+        assert x.s.ops.len() == 1 && x.s.ops[0].phase == p && x.bad.len() == 0
+    }
+    for e in [T3Fate.NotRun, T3Fate.Maybe, T3Fate.Unread, T3Fate.Answered, T3Fate.Ended] {
+        let x = t3x_build(t3x_fate_sit(e))
+        assert t3_net_fate(x.s, T3T_SID) == .Some(e)
+    }
+}

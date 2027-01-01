@@ -1,0 +1,531 @@
+/// T3 Code host seam: runs client effects over the shared HTTP router, keeps the private files, and
+/// applies what the client reports to whichever conversation it belongs to.
+namespace switchblade
+
+/// Work a command asked for; the next tick runs it with file access.
+@derive(Copy, Eq)
+pub enum T3Request {
+    None,
+    Connect,
+    Disconnect,
+}
+
+/// Launcher-side T3 Code state next to the pure client.
+pub struct T3HostState {
+    pub request: T3Request = T3Request.None
+    /// The model list or connection state should be refreshed on the next tick.
+    pub probe: bool = false
+    pub revoke_retry_ns: u64 = 0
+    /// Wall time at one monotonic instant, refreshed every tick.
+    pub anchor: T3Clock = T3Clock { ns: 0, s: 0 }
+    /// The backend Root's Ask AI entries name right now.
+    pub named: AiBackend = AiBackend.OpenCode
+    /// Text a handoff gave back. It returns to the composer the next time Ask AI opens.
+    pub returned: str = ""
+    /// The config folder this launcher holds open, as a home. Every private file is reached through it. "" when
+    /// another one owns T3 Code's state, or nobody does. Then `refusal` says why.
+    pub home: str = ""
+    pub refusal: str = ""
+    /// That open folder, or -1.
+    pub dir: i32 = -1
+    /// When to try to become the owner again, or to look whether the folder is still in its place.
+    pub claim_due_ns: u64 = 0
+    /// Something an earlier launcher left has to be looked after, even with T3 Code off.
+    pub leftovers: bool = false
+    /// The folder was replaced while running. Only a restart can sort that out.
+    pub replaced: bool = false
+    /// Messages the user has to act on and hasn't seen yet.
+    pub unseen: Vec<str> = []
+    /// The lost run the last frame showed. New Thread and Open in T3 Code on a blank chat are about this one only.
+    pub shown_run: Option<T3Row> = Option<T3Row>.None
+}
+
+priv const T3_REVOKE_RETRY_NS: u64 = 60_000_000_000
+
+/// Ask AI runs on T3 Code. Linux only: the sign-in listener exists nowhere else.
+priv fn app_t3_on(st: LauncherState) -> bool { st.overrides.t3_enabled && st.platform.is_linux() }
+
+/// Wall time for `now_ns`, measured from the last tick's anchor.
+priv fn app_t3_clock(st: LauncherState, now_ns: u64) -> T3Clock {
+    let a = st.live.t3.anchor
+    // Time never runs backwards here, so a stale `now_ns` can't start a deadline in the past.
+    let ns = std.num.max(now_ns, a.ns)
+    T3Clock { ns, s: a.s + ((ns - a.ns) / 1_000_000_000).to_i64() }
+}
+
+priv fn app_t3_set_anchor(mut st: LauncherState, now_ns: u64) needs { std.sys.Clock } { st.live.t3.anchor = T3Clock { ns: now_ns, s: now_epoch_s() } }
+
+// --- Effects ---
+
+priv fn app_t3_cancel_wire(mut http: HttpRouter, host: HostHandle, wire_id: u64) needs { Http } {
+    let ids: Vec<u64> = []
+    for p in http.active { if p.owner is HttpOwner.T3Code { wire_id: w } && w == wire_id { ids.push(p.req_id) } }
+    for req_id in ids {
+        HttpRouter.remove(mut http, req_id)
+        let _ = host_http_cancel(host, req_id)
+    }
+}
+
+/// A request that never left reads like one the server refused, so the client doesn't go looking for it.
+priv fn t3_refused_event(msg: str) -> HttpEvent {
+    HttpEvent { kind: HttpEventKind.Response, status: 400, body: occ_str_bytes("{\"error_description\":${jstr(msg)}}") }
+}
+
+priv fn app_t3_run_effects(mut st: LauncherState, host: HostHandle, move effs: Vec<T3Effect>, clock: T3Clock) needs { Http, Store } {
+    let queue = effs
+    while queue.len() > 0 {
+        let batch = std.mem.take(mut queue)
+        for eff in move batch {
+            match eff {
+                T3Effect.SaveLedger => app_t3_save_ledger(mut st)
+                T3Effect.DropGrant => app_t3_drop_grant(mut st)
+                T3Effect.StoreFresh => {
+                    let more = t3_net_on_stored(mut st.live.http.t3, app_t3_store_fresh(st), clock)
+                    queue.append_move(move more)
+                }
+                T3Effect.SaveRevokes => app_t3_save_revokes(mut st)
+                T3Effect.Exchange => {
+                    let on_record = !st.live.http.t3.revokes_dirty
+                    let more = t3_net_exchange(mut st.live.http.t3, on_record)
+                    queue.append_move(move more)
+                }
+                T3Effect.Cancel { wire_id } => app_t3_cancel_wire(mut st.live.http, host, wire_id)
+                T3Effect.Send { wire_id, spec, body, guarded } => {
+                    // A launch or send may have waited since its row was written, so check the disk state now.
+                    if guarded && st.live.http.t3.ledger_dirty { app_t3_save_ledger(mut st) }
+                    let blocked = guarded && st.live.http.t3.ledger_dirty
+                    let req_id = HttpRouter.alloc_id(mut st.live.http)
+                    let bytes = occ_str_bytes(body)
+                    if !blocked && host_http_send(host, req_id, spec, bytes.view_of()) {
+                        HttpRouter.register(mut st.live.http, req_id, HttpOwner.T3Code { wire_id })
+                    } else {
+                        // Without its row on disk a question is refused. A full request pool only delays things.
+                        let ev = if blocked { t3_refused_event("Couldn't save the T3 Code thread list, so nothing was sent") } else { HttpEvent { kind: HttpEventKind.Error, meta: "not_sent" } }
+                        let more = t3_net_on_http(mut st.live.http.t3, wire_id, ev, clock)
+                        queue.append_move(move more)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn app_t3_on_http(mut st: LauncherState, host: HostHandle, wire_id: u64, ev: HttpEvent, now_ns: u64) needs { AppServices } {
+    let clock = app_t3_clock(st, now_ns)
+    let effs = t3_net_on_http(mut st.live.http.t3, wire_id, ev, clock)
+    app_t3_run_effects(mut st, host, move effs, clock)
+    app_t3_flush(mut st, host, now_ns)
+}
+
+// --- Lifecycle ---
+
+/// Before a frame handles its events: after a long idle neither the clock nor the ownership is fresh.
+priv fn app_t3_wake(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.is_live() { return () }
+    app_t3_set_anchor(mut st, now_ns)
+    app_t3_watch_ownership(mut st, host, now_ns)
+}
+
+/// Run queued commands, the sign-in listener, timers and the revoke queue.
+priv fn app_t3_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.is_live() { return () }
+    app_t3_wake(mut st, host, now_ns)
+    let clock = app_t3_clock(st, now_ns)
+    // Overrides can be edited outside the picker.
+    if st.live.http.t3.saved_model != st.overrides.t3_model {
+        st.live.http.t3.saved_model = st.overrides.t3_model.clone()
+        st.live.http.t3.searched = ""
+    }
+    if st.live.http.t3.nonce.len() == 0 { st.live.http.t3.nonce = t3_random_id() }
+    let request = st.live.t3.request
+    st.live.t3.request = T3Request.None
+    match request {
+        T3Request.None => ()
+        T3Request.Connect => app_t3_start_connect(mut st, host, clock)
+        T3Request.Disconnect => if !app_t3_claim(mut st, host, now_ns) { app_t3_switch_off_unowned(mut st, host, now_ns) } else {
+            if st.live.http.t3.auth is .Some { T3OAuth.cancel(host) }
+            // Before the cleanup takes the conversations, which know what never went out.
+            app_t3_keep_unsent(mut st)
+            let effs = t3_net_disconnect(mut st.live.http.t3, clock)
+            app_t3_run_effects(mut st, host, move effs, clock)
+        }
+    }
+    if t3_awaits_callback(st.live.http.t3) {
+        let cb = T3OAuth.poll(host)
+        if !(cb is T3Callback.Pending) {
+            let effs = t3_net_callback(mut st.live.http.t3, cb)
+            app_t3_run_effects(mut st, host, move effs, clock)
+            T3OAuth.cancel(host)
+        }
+    }
+    if app_t3_revokes_due(st) && now_ns >= st.live.t3.revoke_retry_ns {
+        st.live.t3.revoke_retry_ns = now_ns + T3_REVOKE_RETRY_NS
+        if st.live.http.t3.revokes_dirty { app_t3_save_revokes(mut st) }
+        let effs: Vec<T3Effect> = []
+        t3_retry_revokes(mut st.live.http.t3, mut effs)
+        app_t3_run_effects(mut st, host, move effs, clock)
+    }
+    if st.live.t3.probe {
+        st.live.t3.probe = false
+        if st.live.http.t3.conn is T3Conn.Ready || st.live.http.t3.conn is T3Conn.Offline {
+            let effs: Vec<T3Effect> = []
+            t3_refresh_catalog(mut st.live.http.t3, "", mut effs)
+            app_t3_run_effects(mut st, host, move effs, clock)
+        }
+    }
+    if st.live.http.t3.ledger_dirty && !st.live.http.t3.ledger_blocked { app_t3_save_ledger(mut st) }
+    let effs = t3_net_tick(mut st.live.http.t3, clock)
+    app_t3_run_effects(mut st, host, move effs, clock)
+    app_t3_flush(mut st, host, now_ns)
+    app_t3_show_unseen(mut st, host, now_ns)
+    app_t3_pump_held(mut st, host, now_ns)
+    app_ai_sync_labels(mut st)
+}
+
+/// Something is left to revoke, or to write down about it.
+@budget(max_heap_allocs: 0)
+priv fn app_t3_revokes_due(st: LauncherState) -> bool {
+    st.live.http.t3.revokes.len() > 0 || (st.live.http.t3.revokes_dirty && !st.live.http.t3.revokes_blocked && st.live.t3.home.len() > 0)
+}
+
+/// Local requests end with the process; the thread list on disk lets the next start clean up.
+priv fn app_t3_shutdown(mut st: LauncherState, host: HostHandle) needs { Http, T3OAuth, std.sys.Fs } {
+    if !st.is_live() { return () }
+    let wires = std.mem.take(mut st.live.http.t3.wires)
+    for w in wires { app_t3_cancel_wire(mut st.live.http, host, w.id) }
+    if st.live.http.t3.auth is .Some { T3OAuth.cancel(host) }
+    app_t3_disown(mut st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_t3_next_wait_ms(st: LauncherState, now_ns: u64) -> u64 {
+    if !(st.live.t3.request is T3Request.None) || st.live.t3.probe || st.live.http.t3.events.len() > 0 { return 1 }
+    let wait = t3_net_next_wait_ms(st.live.http.t3, now_ns)
+    if st.overlay.feedback.drawn_ns > 0 && app_t3_unseen_up(st) is .Some { wait = std.num.min(wait, occ_due_ms(st.overlay.feedback.drawn_ns + T3_SEEN_NS, now_ns)) }
+    if !app_t3_owns(st) && !st.live.t3.replaced && (app_t3_on(st) || st.live.t3.leftovers) { wait = std.num.min(wait, occ_due_ms(st.live.t3.claim_due_ns, now_ns)) }
+    if app_t3_revokes_due(st) { std.num.min(wait, occ_due_ms(st.live.t3.revoke_retry_ns, now_ns)) } else { wait }
+}
+
+// --- Client events ---
+
+priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let events = std.mem.take(mut st.live.http.t3.events)
+    for ev in move events {
+        st.dirty = true
+        match ev {
+            T3Event.Chat { sid, event } => app_t3_apply_chat(mut st, sid, T3ChatChange.Event { event: event.clone() }, now_ns)
+            T3Event.Acked { sid, model } => app_t3_apply_chat(mut st, sid, T3ChatChange.Acked { model: model.clone() }, now_ns)
+            T3Event.Stopped { sid, note } => {
+                app_t3_apply_chat(mut st, sid, T3ChatChange.Stopped, now_ns)
+                if app_t3_is_shown(st, sid) { app_set_toast(mut st, if note.len() > 0 { note.clone() } else if t3_net_fate(st.live.http.t3, sid) == .Some(T3Fate.Unread) { "Stopped. Press ↵ to read the answer" } else { "Stopped" }, now_ns) }
+            }
+            T3Event.Uncertain { sid } => {
+                let link = t3_net_link(st.live.http.t3, sid)
+                app_t3_apply_chat(mut st, sid, T3ChatChange.Uncertain { msg: t3_uncertain_text(link.len() > 0, st.platform) }, now_ns)
+            }
+            T3Event.Status => {
+                app_ai_sync_server(mut st)
+                if st.chat.backend is AiBackend.T3Code && st.chat.phase is ChatPhase.Failed { st.chat.error_hint = app_t3_error_hint(st, ChatState.session_id(st.chat)) }
+            }
+            T3Event.OpenBrowser { url } => if open_url_opened(url) {
+                app_set_toast(mut st, "Approve Switchblade in your browser", now_ns)
+            } else {
+                T3OAuth.cancel(host)
+                t3_net_connect_failed(mut st.live.http.t3, "Couldn't open your browser")
+            }
+            T3Event.Connected => {
+                app_ai_set_t3(mut st, true)
+                let saved = app_t3_save_lines(st)
+                app_t3_tell(mut st, host, if saved { "Connected to T3 Code" } else { "Connected until Switchblade quits — the setting couldn't be saved" }, !saved, now_ns)
+            }
+            T3Event.ConnectFailed { msg } => {
+                T3OAuth.cancel(host)
+                app_ai_sync_server(mut st)
+                app_t3_tell(mut st, host, msg, false, now_ns)
+            }
+            T3Event.Disconnected { end } => {
+                // A sign-in that never finished changed no setting.
+                let was_on = st.overrides.t3_enabled
+                app_ai_set_t3(mut st, false)
+                let saved = !was_on || app_t3_save_lines(st)
+                let todo = app_t3_disconnect_notice(st, end, saved)
+                let done = if end is T3RevokeEnd.Cancelled && !was_on { "T3 Code sign-in cancelled" } else { "Disconnected from T3 Code" }
+                app_t3_tell(mut st, host, if todo.len() > 0 { todo } else { done }, todo.len() > 0, now_ns)
+            }
+            T3Event.Notice { msg, act } => app_t3_tell(mut st, host, msg, act, now_ns)
+        }
+    }
+    app_t3_sync_chats(mut st)
+}
+
+/// What a chat shows about its run follows the client: Stopping…, a thread to open, and for a blank chat the run
+/// it points at, which can be lost long after its own chat was left.
+priv fn app_t3_sync_chats(mut st: LauncherState) {
+    if !st.is_live() { return () }
+    if st.chat.backend is AiBackend.T3Code {
+        st.chat.stopping = t3_net_stopping(st.live.http.t3, ChatState.session_id(st.chat))
+        let none = app_t3_nothing_to_open(st)
+        if st.chat.server.nothing_to_open != none {
+            st.chat.server.nothing_to_open = none
+            st.dirty = true
+        }
+        let run = t3_uncertain_row(st.live.http.t3.rows)
+        if run != st.chat.server.earlier_run {
+            st.chat.server.earlier_run = run
+            st.dirty = true
+        }
+    }
+    if st.live.ai.stash is .Some(old) && old.backend is AiBackend.T3Code {
+        let on = t3_net_stopping(st.live.http.t3, ChatState.session_id(old))
+        if old.stopping != on {
+            let chat = old.clone()
+            chat.stopping = on
+            st.live.ai.stash = .Some(chat)
+        }
+    }
+}
+
+/// The inspect hint belongs to the old thread only while it's on screen and its link is known.
+priv fn t3_uncertain_text(has_link: bool, platform: Platform) -> str {
+    if has_link { "Previous run may still be running in T3 — press ${platform.mod_symbol()}J to inspect" } else { "Previous run status is uncertain — check T3 Code" }
+}
+
+priv fn app_t3_is_shown(st: LauncherState, sid: str) -> bool {
+    st.visible && st.mode is ViewMode.Chat && st.chat.backend is AiBackend.T3Code && ChatState.session_id(st.chat) == sid
+}
+
+/// One update for a conversation.
+enum T3ChatChange {
+    Event { event: OcEvent },
+    Acked { model: str },
+    Stopped,
+    Uncertain { msg: str },
+}
+
+priv fn t3_change_chat(mut chat: ChatState, change: T3ChatChange, now_ns: u64) {
+    match change {
+        T3ChatChange.Event { event } => {
+            let _ = ChatState.apply_batch(mut chat, [event.clone()], now_ns)
+        }
+        T3ChatChange.Acked { model } => {
+            // The client already drops late replies, so a confirmed run may speak at once.
+            chat.await_fresh_turn = false
+            if model.len() > 0 { chat.model = .Some(model.clone()) }
+        }
+        T3ChatChange.Stopped => {
+            ChatState.interrupt(mut chat, now_ns)
+        }
+        T3ChatChange.Uncertain { msg } => {
+            ChatState.interrupt(mut chat, now_ns)
+            chat.phase = ChatPhase.Failed
+            chat.error_msg = msg.clone()
+        }
+    }
+}
+
+/// Change the conversation `sid` belongs to: the open chat, or the one set aside under an AI command
+/// result. A conversation that is gone gets nothing.
+priv fn app_t3_apply_chat(mut st: LauncherState, sid: str, change: T3ChatChange, now_ns: u64) {
+    let hint = app_t3_error_hint(st, sid)
+    if st.chat.backend is AiBackend.T3Code && ChatState.session_id(st.chat) == sid {
+        t3_change_chat(mut st.chat, change, now_ns)
+        st.chat.error_hint = hint
+        ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
+    } else if st.live.ai.stash is .Some(old) && old.backend is AiBackend.T3Code && ChatState.session_id(old) == sid {
+        let chat = old.clone()
+        t3_change_chat(mut chat, change, now_ns)
+        chat.error_hint = hint
+        st.live.ai.stash = .Some(chat)
+    }
+}
+
+/// What Return does about a failed question, when that isn't asking again.
+priv fn app_t3_error_hint(st: LauncherState, sid: str) -> str {
+    if st.live.http.t3.conn is T3Conn.AuthRequired { return "" }
+    match t3_net_fate(st.live.http.t3, sid) {
+        .Some(T3Fate.Maybe) => "Press ↵ twice to ask again"
+        .Some(T3Fate.Unread) => "Press ↵ to read the answer again"
+        .Some(T3Fate.Answered) => "Press ${st.platform.mod_symbol()}J to open it in T3 Code"
+        _ => ""
+    }
+}
+
+// --- Conversation actions ---
+
+/// Send from the composer. While a run is live or stopping, one follow-up waits for the confirmed stop.
+priv fn app_t3_submit(mut st: LauncherState, host: HostHandle, prompt: str, now_ns: u64) needs { Http, Store } {
+    if prompt.len() == 0 { return () }
+    if st.chat.held_prompt.len() > 0 {
+        if st.query.len() == 0 { app_set_query_plain(mut st, prompt) } else if std.text.trim(st.query) != prompt { app_set_query_plain(mut st, "${st.query} $prompt") }
+        app_set_toast(mut st, "One follow-up is already waiting", now_ns)
+        return ()
+    }
+    // Asked from Root, the composer may hold other text, like what a handoff returned. That stays.
+    let other = if std.text.trim(st.query) == prompt { "" } else { st.query.clone() }
+    app_chat_clear_composer(mut st)
+    if other.len() > 0 { app_set_query_plain(mut st, other) }
+    if ChatState.is_live(st.chat) {
+        st.chat.held_prompt = prompt.clone()
+        app_t3_stop(mut st, host, now_ns)
+        app_set_toast(mut st, "Sends once T3 Code stops", now_ns)
+        return ()
+    }
+    app_t3_ask_now(mut st, host, prompt, now_ns)
+}
+
+/// Send a waiting follow-up once its run stopped, from the open chat or one set aside under an AI Command result.
+priv fn app_t3_pump_held(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    app_t3_pump_open(mut st, host, now_ns)
+    let aside = match st.live.ai.stash {
+        .Some(c) => if c.backend is AiBackend.T3Code && c.held_prompt.len() > 0 && !c.stopping && !ChatState.is_live(c) { c.clone() } else { return () }
+        .None => return ()
+    }
+    // The question belongs to the chat underneath, so that one is the open chat while it goes out.
+    let shown = st.chat.clone()
+    st.live.ai.stash = .None
+    st.chat = aside
+    app_t3_pump_open(mut st, host, now_ns)
+    st.live.ai.stash = .Some(st.chat.clone())
+    st.chat = shown
+}
+
+/// On a new thread when the old one is uncertain.
+priv fn app_t3_pump_open(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if !(st.chat.backend is AiBackend.T3Code) || st.chat.held_prompt.len() == 0 || st.chat.stopping || ChatState.is_live(st.chat) { return () }
+    let prompt = std.mem.take(mut st.chat.held_prompt)
+    let sid = ChatState.session_id(st.chat)
+    let moved = t3_net_is_spent(st.live.http.t3, sid) && t3_net_fate(st.live.http.t3, sid) == .Some(T3Fate.Maybe)
+    app_t3_ask_now(mut st, host, prompt, now_ns)
+    if moved { app_set_toast(mut st, t3_uncertain_text(false, st.platform), now_ns) }
+}
+
+priv fn app_t3_ask_now(mut st: LauncherState, host: HostHandle, prompt: str, now_ns: u64) needs { Http, Store } {
+    if t3_net_is_spent(st.live.http.t3, ChatState.session_id(st.chat)) {
+        let clip = if st.chat.ctx.from_clipboard { st.chat.ctx.clone() } else { ContextAttachment.empty() }
+        app_t3_detach(mut st, host, ChatState.session_id(st.chat), false, now_ns)
+        app_chat_start_over(mut st, st.chat.gen)
+        st.chat.ctx = clip
+    }
+    // Highlighted text never reaches a tool-capable agent unless the user attached it.
+    if !st.chat.ctx.from_clipboard { st.chat.ctx = ContextAttachment.empty() }
+    let sent = ChatState.begin_turn(mut st.chat, prompt, now_ns)
+    app_t3_dispatch(mut st, host, sent, now_ns)
+}
+
+priv fn app_t3_dispatch(mut st: LauncherState, host: HostHandle, sent: str, now_ns: u64) needs { Http, Store } {
+    ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
+    st.dirty = true
+    if !st.is_live() { return () }
+    let clock = app_t3_clock(st, now_ns)
+    // Only the question that goes out names its thread. An earlier one in this chat may never have left.
+    let last: Vec<ChatTurn> = if st.chat.turns.len() > 0 { [st.chat.turns[st.chat.turns.len() - 1].clone()] } else { [] }
+    let ask = T3Ask { sid: ChatState.session_id(st.chat), title: app_chat_title_from(last), prompt: sent.clone() }
+    let (ok, effs) = t3_net_ask(mut st.live.http.t3, ask, clock)
+    if ok { app_t3_run_effects(mut st, host, move effs, clock) } else {
+        st.chat.phase = ChatPhase.Failed
+        st.chat.error_msg = if !app_t3_owns(st) && st.live.t3.refusal.len() > 0 { st.live.t3.refusal.clone() }
+            else if st.live.http.t3.ledger_blocked { "Couldn't read t3_threads.tsv in Switchblade's config folder, so nothing was sent" }
+            else if std.text.char_count(sent) + std.text.char_count(T3_LAUNCH_NOTE) > T3_MESSAGE_MAX { "That question is too long for T3 Code" }
+            else if st.live.http.t3.nonce.len() == 0 { "The system gave no secure random data, so nothing was sent. Try again." }
+            else { T3_MSG_AUTH }
+    }
+}
+
+/// Read a finished answer again without asking the question again.
+priv fn app_t3_reread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    let clock = app_t3_clock(st, now_ns)
+    let sid = ChatState.session_id(st.chat)
+    let effs = t3_net_reread(mut st.live.http.t3, sid, clock) ?? return ()
+    let _ = ChatState.retry_last_turn(mut st.chat, now_ns)
+    ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
+    st.dirty = true
+    app_t3_run_effects(mut st, host, move effs, clock)
+}
+
+/// Ask the newest question again: on the same thread when it still works, else on a new one.
+priv fn app_t3_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    let n = st.chat.turns.len()
+    if n == 0 || ChatState.is_live(st.chat) { return () }
+    if st.is_live() && !app_t3_owns(st) && st.live.t3.refusal.len() > 0 {
+        // The next tick tries to take over. Then Return asks.
+        st.live.t3.claim_due_ns = 0
+        app_set_toast(mut st, st.live.t3.refusal.clone(), now_ns)
+        return ()
+    }
+    if st.is_live() {
+        match st.live.http.t3.conn {
+            // Return starts the sign-in, or starts it over when its browser tab is gone. The chat waits.
+            T3Conn.AuthRequired | T3Conn.Authorizing | T3Conn.Disconnected => { app_t3_connect(mut st, now_ns); return () }
+            T3Conn.Disconnecting => { app_set_toast(mut st, "T3 Code is disconnecting", now_ns); return () }
+            T3Conn.Ready | T3Conn.Offline => ()
+        }
+        match t3_net_fate(st.live.http.t3, ChatState.session_id(st.chat)) {
+            .Some(T3Fate.Unread) => { app_t3_reread(mut st, host, now_ns); return () }
+            .Some(T3Fate.Answered) => {
+                app_set_toast(mut st, "T3 Code already answered this. Press ${st.platform.mod_symbol()}J to open it", now_ns)
+                return ()
+            }
+            _ => ()
+        }
+    }
+    // Only the user can decide to run something twice.
+    if st.is_live() && t3_net_must_warn(mut st.live.http.t3, ChatState.session_id(st.chat)) {
+        app_set_toast(mut st, "That question may have run already. Press ↵ again to ask it on a new thread", now_ns)
+        return ()
+    }
+    // A turn that once carried highlighted text is retried without it.
+    let ambient = st.chat.turns[n - 1].context_label.starts_with("Selection")
+    let plain = st.chat.turns[n - 1].user_prompt.clone()
+    if ambient { st.chat.turns[n - 1].sent_prompt = plain.clone(); st.chat.turns[n - 1].context_label = "" }
+    let sent = if st.chat.turns[n - 1].sent_prompt.len() > 0 { st.chat.turns[n - 1].sent_prompt.clone() } else { plain.clone() }
+    if t3_net_is_spent(st.live.http.t3, ChatState.session_id(st.chat)) {
+        let label = st.chat.turns[n - 1].context_label.clone()
+        app_t3_detach(mut st, host, ChatState.session_id(st.chat), false, now_ns)
+        app_chat_start_over(mut st, st.chat.gen)
+        let _ = ChatState.begin_turn(mut st.chat, plain, now_ns)
+        st.chat.turns[0].sent_prompt = sent.clone()
+        st.chat.turns[0].context_label = label
+        chat_relayout(mut st.chat)
+    } else { let _ = ChatState.retry_last_turn(mut st.chat, now_ns) }
+    app_t3_dispatch(mut st, host, sent, now_ns)
+}
+
+/// Ask the server to stop this conversation's run. The chat shows Stopping… until it confirms.
+priv fn app_t3_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if !ChatState.is_live(st.chat) || st.chat.stopping { return () }
+    st.dirty = true
+    if !st.is_live() {
+        ChatState.interrupt(mut st.chat, now_ns)
+        return ()
+    }
+    let clock = app_t3_clock(st, now_ns)
+    let sid = ChatState.session_id(st.chat)
+    let effs = t3_net_stop(mut st.live.http.t3, sid, clock)
+    app_t3_run_effects(mut st, host, move effs, clock)
+    app_t3_sync_chats(mut st)
+}
+
+/// Hand a conversation's thread to the detached table before its `ChatState` goes away.
+priv fn app_t3_detach(mut st: LauncherState, host: HostHandle, sid: str, dismiss: bool, now_ns: u64) needs { Http, Store } {
+    if !st.is_live() { return () }
+    let clock = app_t3_clock(st, now_ns)
+    let effs = t3_net_detach(mut st.live.http.t3, sid, dismiss, clock)
+    app_t3_run_effects(mut st, host, move effs, clock)
+}
+
+/// New Thread. On an uncertain conversation it forgets that one too. On a blank chat that points at a lost run it
+/// only dismisses the run: there is no thread to leave, and what is being written stays.
+priv fn app_t3_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if st.chat.backend is AiBackend.T3Code && st.is_live() {
+        let sid = ChatState.session_id(st.chat)
+        if t3_net_is_spent(st.live.http.t3, sid) { app_t3_detach(mut st, host, sid, true, now_ns) } else if st.chat.turns.len() == 0 && st.live.t3.shown_run is .Some(r) {
+            let effs: Vec<T3Effect> = []
+            t3_forget_row(mut st.live.http.t3, r, mut effs)
+            app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
+            app_ai_sync_server(mut st)
+            app_set_toast(mut st, if st.live.http.t3.ledger_dirty { "Dismissed for now. It couldn't be saved, so the run may be back after a restart" } else { "Dismissed. That run isn't listed here any more" }, now_ns)
+            return ()
+        }
+    }
+    app_chat_new_thread(mut st, host, now_ns)
+}

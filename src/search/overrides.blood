@@ -129,6 +129,10 @@ pub struct OverrideStore {
     pub opencode_url: str = ""
     /// Settings › OpenCode › Default AI Command Model (`provider/model[#variant]`); "" uses each command's default.
     pub ai_model: str = ""
+    /// Ask AI runs on the local T3 Code server (`T3` row only when true; Connect T3 Code sets it).
+    pub t3_enabled: bool = false
+    /// The model for new T3 Code conversations (`T3M` row), apart from `ai_model`; "" picks the fastest.
+    pub t3_model: str = ""
     pub snippets_auto_expand: bool = true
     pub snippets_auto_expand_set: bool = false
     /// Windows-only opt-in. Existing overrides files (including Mac ones with Q=1) stay off until

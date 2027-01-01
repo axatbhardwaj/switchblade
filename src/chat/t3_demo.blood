@@ -1,0 +1,44 @@
+/// Synthetic T3 Code conversations for `--demo` and offscreen proofs. Every name, id and answer is made up.
+namespace switchblade
+
+priv const T3_DEMO_CATALOG: str = "{\"providers\":[{\"providerInstanceId\":\"claudeAgent\",\"canRunChildTask\":true,\"models\":[{\"id\":\"claude-haiku-5-5\",\"label\":\"Claude Haiku 5.5\",\"options\":[{\"id\":\"effort\",\"values\":[\"low\",\"medium\",\"high\"]}]},{\"id\":\"claude-sonnet-5-5\",\"label\":\"Claude Sonnet 5.5\",\"options\":[{\"id\":\"effort\",\"values\":[\"low\",\"high\"]}]}]},{\"providerInstanceId\":\"codex\",\"canRunChildTask\":true,\"models\":[{\"id\":\"example-codex\",\"label\":\"Example Codex\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"low\",\"high\"]}]}]},{\"providerInstanceId\":\"antigravity\",\"canRunChildTask\":true,\"omittedModels\":3,\"models\":[{\"id\":\"example-gemini\",\"label\":\"Example Gemini\",\"options\":[{\"id\":\"thought_level\",\"values\":[\"low\",\"high\"]}]}]}]}"
+
+/// Connect in `--demo`: no server, just the made-up catalog.
+priv fn app_t3_demo_connect(mut st: LauncherState) {
+    st.live.http.t3.conn = T3Conn.Ready
+    if json_parse(T3_DEMO_CATALOG) is .Some(v) && t3_decode_catalog(v) is .Some(cat) { st.live.http.t3.catalog = cat }
+    app_ai_set_t3(mut st, true)
+}
+
+/// Put Ask AI in the T3 Code state `name` asks for (`--headless-card t3-…`). Other names change nothing.
+priv fn t3_demo_proof(mut st: LauncherState, name: str, now_ns: u64) {
+    if !name.starts_with("t3-") { return () }
+    st.chat = ChatState.new(1)
+    app_t3_demo_connect(mut st)
+    match name {
+        "t3-offline" => st.live.http.t3.conn = T3Conn.Offline
+        "t3-reconnect" => st.live.http.t3.conn = T3Conn.AuthRequired
+        _ => {
+            let _ = ChatState.begin_turn(mut st.chat, "Why does my laptop wake up in its bag?", now_ns)
+            st.chat.session_created = true
+            st.chat.model = .Some("claudeAgent/claude-haiku-5-5#low")
+        }
+    }
+    app_ai_sync_server(mut st)
+    let answer = "- A **wake source** is firing: often the lid switch, a USB device or a timer.\n- List them with `cat /proc/acpi/wakeup`, then switch off the ones you don't need.\n- Check `journalctl -b -1 -u systemd-logind` for what happened just before it woke."
+    match name {
+        "t3-approval" => {
+            let _ = ChatState.apply_batch(mut st.chat, [OcEvent.Tool { state: ToolState.NeedsApproval, call_id: "t3_approval:demo", name: T3_PILL_APPROVAL }], now_ns)
+        }
+        "t3-stopping" => {
+            st.chat.stopping = true
+            st.chat.held_prompt = "And on battery?"
+        }
+        "t3-answer" | "t3-picker" => {
+            let _ = ChatState.apply_batch(mut st.chat, [OcEvent.TextEnded { msg_id: "run_demo", ordinal: 0, text: answer }, OcEvent.Idle], now_ns)
+            if name == "t3-picker" { app_chat_picker_open(mut st) }
+        }
+        _ => ()
+    }
+    chat_relayout(mut st.chat)
+}

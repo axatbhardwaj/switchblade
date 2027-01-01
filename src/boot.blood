@@ -417,6 +417,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
     if !offscreen && !early_quit {
         let _ = host_set_ui_scale(host, ui_scale_milli(st.overrides.ui_scale))
         app_oc_init(mut st, host)
+        app_t3_init(mut st, host, std.sys.Clock.now())
         st.panel.ax_trusted = !st.platform.is_macos() || host_ax_is_trusted()
         app_sync_snippet_expander(st, host)
         app_hyperkey_boot(mut st, host)
@@ -470,6 +471,7 @@ pub fn app_boot(host: HostHandle, args: Vec<str>, options: CliOptions, reuse_hos
         if options.proof_reduced_motion { st.panel.reduced_motion = true }
         if options.proof_confetti_ms is .Some(ms) { app_confetti_arm_proof(st, host, ms, options.proof_confetti_seed) }
         st.overlay.card = proof_card(options.proof_card)
+        t3_demo_proof(mut st, options.proof_card, std.sys.Clock.now())
         if hotkey_recorder_proof(options.proof_card) is .Some((existing, note)) {
             app_open_hotkey_recorder(mut st, host, "cmd:windows", "Switch Window")
             st.overlay.actions.rec.existing = existing

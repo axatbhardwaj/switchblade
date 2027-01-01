@@ -563,7 +563,7 @@ priv fn app_apply_context_ready(mut st: LauncherState, mut vs: LauncherViewState
     st.input.context_sel = if (parsed.status is AxStatus.Ready) && !parsed.from_clipboard { parsed.selected_text.clone() } else { "" }
     // An empty payload clears the previous selection as well. Explicit clipboard attachments
     // and an open AI result own their context independently of the frontmost application.
-    if !(st.chat.ctx.attached && st.chat.ctx.from_clipboard) && !app_ai_result_open(st) && !ChatState.is_adopted(st.chat) {
+    if !(st.chat.ctx.attached && st.chat.ctx.from_clipboard) && !app_ai_result_open(st) && !ChatState.is_adopted(st.chat) && st.chat.backend is AiBackend.OpenCode {
         if raw.len() == 0 { st.chat.ctx = ContextAttachment.empty() }
         else if !st.live.chat_ctx_dismissed { st.chat.ctx = parsed.clone() }
     }
@@ -590,8 +590,8 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
     for ev in evs {
         match ev {
             OcEvent.ServerStatus { status } => {
-                st.chat.server = status.clone()
-                if st.chat.picker.open {
+                if st.chat.backend is AiBackend.OpenCode { st.chat.server = status.clone() }
+                if st.chat.picker.open && st.chat.backend is AiBackend.OpenCode {
                     st.chat.picker.items = oc_build_model_choices(st.chat.server, st.chat.picker.query)
                     if st.chat.picker.sel >= st.chat.picker.items.len() { st.chat.picker.sel = 0 }
                 }
@@ -622,7 +622,7 @@ priv fn app_apply_opencode_ready(mut st: LauncherState, host: HostHandle, evs: V
         return ()
     }
     let keep = if st.mode is ViewMode.Root { app_capture_root_action_target(st) } else { RootActionTarget.Inactive }
-    let chat_changed = ChatState.apply_batch(mut st.chat, evs, now_ns)
+    let chat_changed = st.chat.backend is AiBackend.OpenCode && ChatState.apply_batch(mut st.chat, evs, now_ns)
     let sess_changed = oc_sessions_apply_batch(mut st.live.oc_sessions, evs)
     if ChatState.is_adopted(st.chat) && !ChatState.is_live(st.chat) {
         if oc_sessions_status_for(st.live.oc_sessions, st.chat.adopted_sid) is .Some(sst) {

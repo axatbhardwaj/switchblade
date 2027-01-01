@@ -1,0 +1,91 @@
+/// T3 Code sign-in callback listener and PKCE values, backed by the native loopback server.
+/// Everything it returns is secret: never log a flow or a callback.
+namespace switchblade
+
+/// One running sign-in: the loopback port and the values the authorize and token requests need.
+pub struct T3OAuthFlow {
+    pub port: u64
+    pub state: str
+    pub challenge: str
+    pub verifier: str
+}
+
+/// What the browser has sent back so far.
+@derive(Eq)
+pub enum T3Callback {
+    Pending,
+    /// `iss` is "" when the server left it out.
+    Code { code: str, iss: str },
+    Denied { error: str },
+    TimedOut,
+    /// No sign-in is running, or its listener broke.
+    Failed,
+}
+
+/// One sign-in at a time: `start` replaces a running one, and `cancel` always frees it.
+pub service T3OAuth {
+    fn start(host: HostHandle, timeout_ms: u64) -> Option<T3OAuthFlow>
+    fn poll(host: HostHandle) -> T3Callback
+    fn cancel(host: HostHandle)
+}
+
+priv const T3_OAUTH_BUF: u64 = 4096
+
+/// Parse `port<TAB>state<TAB>challenge<TAB>verifier`.
+priv fn t3_parse_flow(raw: str) -> Option<T3OAuthFlow> {
+    let cols = std.text.split(raw, "\t")
+    if cols.len() != 4 { return .None }
+    let port = parse_u64(cols[0]) ?? return .None
+    if port == 0 || port > 65535 || cols[1].len() == 0 || cols[2].len() == 0 || cols[3].len() == 0 { return .None }
+    .Some(T3OAuthFlow { port, state: cols[1].clone(), challenge: cols[2].clone(), verifier: cols[3].clone() })
+}
+
+/// Parse the native poll record; anything unknown is `Failed`.
+priv fn t3_parse_callback(raw: str) -> T3Callback {
+    let cols = std.text.split(raw, "\t")
+    match cols[0] {
+        "P" => if cols.len() == 1 { T3Callback.Pending } else { T3Callback.Failed }
+        "C" => if cols.len() == 3 && cols[1].len() > 0 { T3Callback.Code { code: cols[1].clone(), iss: cols[2].clone() } } else { T3Callback.Failed }
+        "E" => if cols.len() == 2 && cols[1].len() > 0 { T3Callback.Denied { error: cols[1].clone() } } else { T3Callback.Failed }
+        "T" => T3Callback.TimedOut
+        _ => T3Callback.Failed
+    }
+}
+
+/// `T3OAuth` on the native listener. macOS and Windows have none, so `start` answers `None` there.
+pub layer T3OAuth.Live: T3OAuth needs { switchblade_host.DesktopHost } {
+    fn start(host: HostHandle, timeout_ms: u64) -> Option<T3OAuthFlow> {
+        let buf = std.bytes.Bytes.zeroed(T3_OAUTH_BUF)
+        let n = {
+            let dst: [u8] = buf.slice_mut(0, T3_OAUTH_BUF)
+            switchblade_host.DesktopHost.t3_oauth_start(host.raw, timeout_ms, mut dst)
+        }
+        if n == 0 || n > T3_OAUTH_BUF { return .None }
+        let flow = t3_parse_flow(host_bytes_to_str(buf.view_range(0, n), n, false))
+        buf.zeroize()
+        flow
+    }
+
+    fn poll(host: HostHandle) -> T3Callback {
+        let buf = std.bytes.Bytes.zeroed(T3_OAUTH_BUF)
+        let n = {
+            let dst: [u8] = buf.slice_mut(0, T3_OAUTH_BUF)
+            switchblade_host.DesktopHost.t3_oauth_poll(host.raw, mut dst)
+        }
+        if n == 0 || n > T3_OAUTH_BUF { return T3Callback.Failed }
+        let got = t3_parse_callback(host_bytes_to_str(buf.view_range(0, n), n, false))
+        buf.zeroize()
+        got
+    }
+
+    fn cancel(host: HostHandle) {
+        let _ = switchblade_host.DesktopHost.t3_oauth_cancel(host.raw)
+    }
+}
+
+/// No sign-in listener, for `--demo` and headless runs.
+pub layer T3OAuth.None: T3OAuth {
+    fn start(host: HostHandle, timeout_ms: u64) -> Option<T3OAuthFlow> { let _ = host; let _ = timeout_ms; .None }
+    fn poll(host: HostHandle) -> T3Callback { let _ = host; T3Callback.Failed }
+    fn cancel(host: HostHandle) { let _ = host }
+}

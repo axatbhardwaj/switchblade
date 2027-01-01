@@ -1,0 +1,289 @@
+/// What the T3 Code client knows: the connection, each conversation's operation, requests in flight, and what
+/// it asks the host to do. The rules live in t3_client.blood and t3_client_ops.blood.
+namespace switchblade
+
+priv const T3_ACTIVE_BUDGET_NS: u64 = 120_000_000_000
+priv const T3_APPROVAL_BUDGET_NS: u64 = 600_000_000_000
+priv const T3_STOP_BUDGET_NS: u64 = 20_000_000_000
+priv const T3_ACK_BUDGET_NS: u64 = 5_000_000_000
+priv const T3_DISCONNECT_BUDGET_NS: u64 = 10_000_000_000
+/// A launch or send checks the server first when nothing answered for this long, so a restarted or
+/// stopped server is found before the request leaves instead of making its outcome uncertain.
+priv const T3_FRESH_NS: u64 = 10_000_000_000
+/// Cleanup leaves room for the open conversation in the 16-slot HTTP host.
+priv const T3_MAX_CLEANUP: u64 = 6
+
+@derive(Copy)
+pub struct T3Clock {
+    pub ns: u64
+    pub s: i64
+}
+
+@derive(Copy, Eq)
+pub enum T3Conn {
+    Disconnected,
+    Authorizing,
+    Ready,
+    AuthRequired,
+    Offline,
+    Disconnecting,
+}
+
+@derive(Copy, Eq)
+pub enum T3Phase {
+    Launching,
+    Sending,
+    Running,
+    NeedsApproval,
+    Reading,
+    Stopping,
+    /// The last run ended; the thread takes a follow-up.
+    Idle,
+    /// Switchblade can't tell what runs there now. It never sends to or interrupts this thread again.
+    Uncertain,
+}
+
+/// One assistant message being collected. `next` is the offset where its text was cut off.
+pub struct T3Item {
+    pub id: str
+    pub position: u64
+    pub text: str
+    pub next: Option<u64> = .None
+}
+
+/// Progress through a backward, page-by-page thread read.
+pub struct T3Scan {
+    pub active: bool = false
+    pub before: Option<u64> = .None
+    pub items: Vec<T3Item> = []
+}
+
+/// What became of a conversation's newest question. Written before each step that could change the truth, so
+/// whatever goes missing afterwards leaves the careful answer.
+@derive(Copy, Eq)
+pub enum T3Fate {
+    /// It certainly didn't run: it never left, or the server refused it.
+    NotRun,
+    /// It left, and nothing proves yet how it ended.
+    Maybe,
+    /// Its run finished and nobody has read the answer. Only the reading is repeated.
+    Unread,
+    /// The answer was shown, empty or cut short included. Never asked again.
+    Answered,
+    /// Its run was stopped or failed.
+    Ended,
+}
+
+/// One conversation's operation on its thread. It lives exactly as long as the conversation, also when the
+/// thread is gone or never was: then `thread_id` is empty.
+pub struct T3Op {
+    pub sid: str
+    /// Bumped whenever work is abandoned; a reply for an older generation is dropped.
+    pub op_gen: u64 = 1
+    pub phase: T3Phase = T3Phase.Launching
+    pub grant_id: str = ""
+    pub request_id: str = ""
+    pub thread_id: str = ""
+    pub run_id: str = ""
+    pub prev_run_id: str = ""
+    pub link: str = ""
+    pub created_s: i64 = 0
+    pub title: str = ""
+    pub prompt: str = ""
+    pub model: str = ""
+    pub is_send: bool = false
+    /// The launch or send left Switchblade.
+    pub sent: bool = false
+    /// The server confirmed `run_id` as this operation's run.
+    pub acked: bool = false
+    /// The launch's answer was lost, so its thread has to be looked up.
+    pub lost: bool = false
+    /// A lookup for it failed, so an empty one proves nothing.
+    pub unsure: bool = false
+    pub interrupted: bool = false
+    /// The approval pill on screen, or "".
+    pub pill: str = ""
+    /// Our runs on this thread, and when its own list last showed no others. Only right then is it settled.
+    pub runs: u64 = 0
+    pub sole_ns: u64 = 0
+    pub wire: u64 = 0
+    pub started_ns: u64 = 0
+    pub approval_ns: u64 = 0
+    pub stop_ns: u64 = 0
+    pub retry_at_ns: u64 = 0
+    pub tries: u64 = 0
+    pub note: str = ""
+    pub scan: T3Scan = T3Scan {}
+    /// What became of the question, and whether the user was already asked before repeating it.
+    pub fate: T3Fate = T3Fate.NotRun
+    pub warned: bool = false
+    /// The operation is over; drop it from its table. Never set while its chat is there.
+    pub done: bool = false
+}
+
+/// An abandoned conversation still being stopped and settled, independent of any `ChatState`.
+pub struct T3DetachedOp {
+    pub op: T3Op
+}
+
+@derive(Copy, Eq)
+pub enum T3WireKind {
+    Init,
+    Initialized,
+    Catalog,
+    Search,
+    Launch,
+    Send,
+    Wait,
+    Activity,
+    Messages,
+    ItemText,
+    Lookup,
+    FindRun,
+    Interrupt,
+    Sole,
+    Settle,
+    Unsettle,
+    Register,
+    Token,
+    /// A token exchange whose sign-in was given up. Its reply is read only to revoke what it issued.
+    StrayToken,
+    Revoke,
+    RevokeQueued,
+}
+
+/// One request. It waits unsent while the MCP session is being set up.
+pub struct T3Wire {
+    pub id: u64
+    pub kind: T3WireKind
+    pub sid: str = ""
+    pub op_gen: u64 = 0
+    pub tool: str = ""
+    pub args: str = ""
+    pub timeout_ms: u64 = T3_CALL_TIMEOUT_MS
+    pub sent: bool = false
+    pub retried: bool = false
+    /// The session it was sent in, counted by `session_seq`.
+    pub session: u64 = 0
+}
+
+/// What became of the credential on disconnect.
+@derive(Copy, Eq)
+pub enum T3RevokeEnd {
+    Revoked,
+    Queued,
+    /// There was no readable credential left to revoke.
+    Missing,
+    /// Only a first sign-in was running, and the browser hadn't approved it.
+    Cancelled,
+}
+
+pub enum T3Effect {
+    /// `guarded` requests may only leave after the ledger is safely on disk.
+    Send { wire_id: u64, spec: HttpSpec, body: str, guarded: bool },
+    Cancel { wire_id: u64 },
+    SaveLedger,
+    /// Write `fresh` in place of the stored sign-in. The launcher reports back with `t3_net_on_stored`.
+    StoreFresh,
+    /// The stored sign-in isn't needed any more.
+    DropGrant,
+    SaveRevokes,
+    /// Exchange the code, now that this is on record. The launcher reports back with `t3_net_exchange`.
+    Exchange,
+}
+
+/// What the launcher should show or do next.
+pub enum T3Event {
+    Chat { sid: str, event: OcEvent },
+    /// A run is confirmed as this conversation's own.
+    Acked { sid: str, model: str },
+    Stopped { sid: str, note: str },
+    Uncertain { sid: str },
+    Status,
+    OpenBrowser { url: str },
+    Connected,
+    ConnectFailed { msg: str },
+    Disconnected { end: T3RevokeEnd },
+    /// `act`: the user has to do something about it.
+    Notice { msg: str, act: bool },
+}
+
+pub struct T3AuthFlow {
+    pub flow: T3OAuthFlow
+    pub grant_id: str
+    pub client_id: str = ""
+    /// What the browser brought back, until it is exchanged.
+    pub code: str = ""
+    pub reconnect: bool = false
+}
+
+pub struct T3NetState {
+    pub conn: T3Conn = T3Conn.Disconnected
+    pub grant: T3Grant = T3Grant {}
+    /// A sign-in the server just issued. It counts only once it is stored.
+    pub fresh: Option<T3Grant> = .None
+    pub session: T3Session = T3Session {}
+    pub session_seq: u64 = 0
+    /// When to set the session up again after its request couldn't leave.
+    pub session_retry_ns: u64 = 0
+    pub catalog: T3Catalog = T3Catalog {}
+    pub saved_model: str = ""
+    /// The saved model the last finished search was for, and the one a running search is for.
+    pub searched: str = ""
+    pub searching: str = ""
+    pub ops: Vec<T3Op> = []
+    pub detached: Vec<T3DetachedOp> = []
+    pub rows: Vec<T3Row> = []
+    /// The ledger on disk couldn't be read. Nothing may start until it can, or its threads would be forgotten.
+    pub ledger_blocked: bool = false
+    /// The revoke queue or the sign-in file holds something that wasn't loaded. It is never replaced or removed.
+    pub revokes_blocked: bool = false
+    pub grant_blocked: bool = false
+    /// `rows` holds a change that isn't on disk yet. No launch or send leaves while it is set.
+    pub ledger_dirty: bool = false
+    /// `revokes` holds a change that isn't on disk yet, so the stored grant must stay.
+    pub revokes_dirty: bool = false
+    /// The user was told about a revoke that is neither stored nor confirmed.
+    pub revoke_told: bool = false
+    pub revokes: Vec<T3Revoke> = []
+    /// A code is being exchanged, so the server may have issued an access nobody has seen. Kept on disk with
+    /// `revokes`: if Switchblade ends before the answer, the next start says where to look.
+    pub unanswered: bool = false
+    /// An access may be left that is in no file, and the user hasn't seen that said. Keeps `unanswered` on disk.
+    pub untold: bool = false
+    pub auth: Option<T3AuthFlow> = .None
+    pub wires: Vec<T3Wire> = []
+    pub events: Vec<T3Event> = []
+    pub next_wire: u64 = 1
+    pub next_seq: u64 = 1
+    /// Random per process, so request ids never repeat across restarts.
+    pub nonce: str = ""
+    pub next_request: u64 = 1
+    pub last_ok_ns: u64 = 0
+    pub sweep_due_ns: u64 = 0
+    pub disconnect_ns: u64 = 0
+}
+
+/// A local conversation id. Never reused, and never shaped like an OpenCode quick-ask id.
+pub fn T3NetState.alloc_sid(mut s: T3NetState) -> str {
+    let id = "ses_switchblade_t3_${s.next_seq}"
+    s.next_seq = s.next_seq + 1
+    id
+}
+
+priv fn t3_alloc_request(mut s: T3NetState) -> str {
+    let id = "sb-${s.nonce}-${s.next_request}"
+    s.next_request = s.next_request + 1
+    id
+}
+
+priv fn t3_push_chat(mut s: T3NetState, sid: str, event: OcEvent) {
+    s.events.push(T3Event.Chat { sid: sid.clone(), event: event.clone() })
+}
+
+priv fn t3_set_conn(mut s: T3NetState, conn: T3Conn) {
+    if s.conn != conn {
+        s.conn = conn
+        s.events.push(T3Event.Status)
+    }
+}

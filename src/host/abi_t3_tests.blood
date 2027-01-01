@@ -1,0 +1,83 @@
+/// Pins the T3 Code sign-in ops across the C seam and drives the real Linux loopback listener:
+/// Blood starts it, a local `curl` plays the browser, and Blood reads back the validated callback.
+namespace switchblade
+
+priv const T3_ABI_SYMBOLS: [str; 3] = [
+    "switchblade_mac_t3_oauth_start", "switchblade_mac_t3_oauth_poll", "switchblade_mac_t3_oauth_cancel",
+]
+
+priv fn abi_t3_get(url: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    for a in ["-s", "-o", "/dev/null", "-m", "5", "--noproxy", "*", "-w", "%{http_code}"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, url)
+    let outs = (try std.sys.run_batch([cmd], 1)).ok() ?? return ""
+    if outs.len() == 1 { std.text.trim(outs[0].stdout) } else { "" }
+}
+
+/// Poll until the listener leaves `Pending` (the reply reaches curl before the worker publishes it).
+priv fn abi_t3_settled(host: HostHandle) -> T3Callback needs { T3OAuth, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < end {
+        let got = T3OAuth.poll(host)
+        if !(got is T3Callback.Pending) { return got }
+    }
+    T3Callback.Pending
+}
+
+test "T3 Code sign-in ops exist on macOS, Linux and Windows and only the T3OAuth service binds them" {
+    provide { std.sys.Host } {
+        let abi = std.sys.Fs.read_text("libs/switchblade_host/mac/switchblade_abi.h")?
+        let mac = std.sys.Fs.read_text("libs/switchblade_host/mac/http_mac.m")?
+        let win = std.sys.Fs.read_text("libs/switchblade_host/win/stubs_win.c")?
+        let linux = std.sys.Fs.read_text("libs/gui2/linux/os_linux_t3_oauth.c")?
+        let svc = std.sys.Fs.read_text("src/host/t3_oauth_service.blood")?
+        for sym in T3_ABI_SYMBOLS {
+            assert abi.contains(" $sym(") && mac.contains(" $sym(") && win.contains(" $sym(") && linux.contains(" $sym(")
+        }
+        assert std.text.count(svc, "DesktopHost.t3_oauth_") == 3
+        // Every platform's flag mask accepts NO_PROXY, so a T3 request is never refused as malformed.
+        let win_http = std.sys.Fs.read_text("libs/switchblade_host/win/http_win.c")?
+        let linux_http = std.sys.Fs.read_text("libs/gui2/linux/os_linux_http.h")?
+        for src in [mac, win_http, linux_http] {
+            let at = find_sub_from(src, "#define SB_HTTP_VALID_FLAGS", 0) ?? 0
+            assert at > 0 && src[at..std.num.min(at + 400, src.len())].contains("SWITCHBLADE_HTTP_NO_PROXY")
+        }
+    }
+}
+
+test "the linked loopback listener refuses a wrong state, then hands Blood the validated callback" {
+    if !std.os.linux() { return () }
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host } {
+        provide { switchblade_host.DesktopHost, T3OAuth.Live } {
+            assert T3OAuth.poll(host) is T3Callback.Failed
+            let assert .Some(flow) = T3OAuth.start(host, 10_000)
+            assert flow.port > 0 && flow.state.len() == 32 && flow.challenge.len() == 43 && flow.verifier.len() == 43
+            assert T3OAuth.poll(host) is T3Callback.Pending
+            let base = "http://127.0.0.1:${flow.port}/callback"
+            assert abi_t3_get("$base?code=synthetic-code&state=wrong") == "400"
+            assert T3OAuth.poll(host) is T3Callback.Pending
+            assert abi_t3_get("$base?code=synthetic-code&state=${flow.state}&iss=http%3A%2F%2F127.0.0.1%3A3773") == "200"
+            assert abi_t3_settled(host) is T3Callback.Code { code, iss } && code == "synthetic-code" && iss == "http://127.0.0.1:3773"
+            T3OAuth.cancel(host)
+            assert T3OAuth.poll(host) is T3Callback.Failed
+        }
+    }
+}
+
+test "the linked listener reports a denied sign-in and a deadline, and a restart replaces the old flow" {
+    if !std.os.linux() { return () }
+    let host = HostHandle { raw: 0 }
+    provide { std.sys.Host } {
+        provide { switchblade_host.DesktopHost, T3OAuth.Live } {
+            let assert .Some(first) = T3OAuth.start(host, 10_000)
+            let assert .Some(flow) = T3OAuth.start(host, 10_000)
+            assert flow.state != first.state && flow.verifier != first.verifier
+            assert abi_t3_get("http://127.0.0.1:${flow.port}/callback?error=access_denied&state=${flow.state}") == "200"
+            assert abi_t3_settled(host) is T3Callback.Denied { error } && error == "access_denied"
+            assert T3OAuth.start(host, 60) is .Some
+            assert abi_t3_settled(host) is T3Callback.TimedOut
+            T3OAuth.cancel(host)
+        }
+    }
+}

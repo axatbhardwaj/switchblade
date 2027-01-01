@@ -8,6 +8,8 @@ pub fn app_log(mut logs: LogRing, msg: str) needs { std.os.Libc } {
 }
 
 priv const STORE_HOME_PREFIX: str = "SWITCHBLADE_HOME="
+/// Marks a home that is one config folder, named directly. Only its config files can be reached.
+priv const STORE_DIR_PREFIX: str = "SWITCHBLADE_CONFIG_DIR="
 
 priv fn get_home_dir() -> str needs { std.sys.Env } {
     if std.os.windows() {
@@ -52,6 +54,7 @@ priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
 
 /// Directory for user-editable config files (`$SWITCHBLADE_HOME/config` or `~/.config/switchblade`).
 priv fn host_config_dir(home: str) -> str {
+    if std.text.starts_with(home, STORE_DIR_PREFIX) { return home[STORE_DIR_PREFIX.len()..home.len()].clone() }
     match store_custom_root(home) {
         .Some(root) => "$root/config"
         .None => "$home/.config/switchblade"
@@ -202,7 +205,42 @@ priv fn load_override_store(home: str) -> OverrideStore needs { std.sys.Fs } {
 
 /// Persist `overrides.tsv`, refusing to overwrite when the last load failed.
 priv fn try_save_override_store(home: str, ov: OverrideStore) -> bool needs { Store } {
-    !ov.read_failed && host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(ov))
+    host_write_config_text(home, "overrides.tsv", override_store_text(home, ov) ?? return false)
+}
+
+/// The same with the private atomic writer, which leaves the old file in place when it fails.
+priv fn save_override_bindings(home: str, ov: OverrideStore) -> bool needs { Store, std.sys.Fs } {
+    host_write_private_config(home, "overrides.tsv", override_store_text(home, ov) ?? return false)
+}
+
+/// What a launcher may write as `overrides.tsv`: its own settings around the T3 Code lines that are on disk now,
+/// because another launcher may have changed those. `None` when nobody can tell what the file holds.
+priv fn override_store_text(home: str, ov: OverrideStore) -> Option<str> needs { Store } {
+    if ov.read_failed { return .None }
+    let out = ov.clone()
+    match Store.read_config(home, "overrides.tsv") {
+        ConfigRead.Text { text } => {
+            let disk = OverrideStore.decode_tsv(text)
+            out.t3_enabled = disk.t3_enabled
+            out.t3_model = disk.t3_model.clone()
+        }
+        ConfigRead.Missing => ()
+        ConfigRead.Failed => return .None
+    }
+    .Some(OverrideStore.encode_tsv(out))
+}
+
+/// Change only the T3 Code lines of `overrides.tsv`. Nothing else in Switchblade changes them.
+priv fn save_t3_lines(home: str, ov: OverrideStore) -> bool needs { Store } {
+    if ov.read_failed || home.len() == 0 { return false }
+    let out = match Store.read_config(home, "overrides.tsv") {
+        ConfigRead.Text { text } => OverrideStore.decode_tsv(text)
+        ConfigRead.Missing => ov.clone()
+        ConfigRead.Failed => return false
+    }
+    out.t3_enabled = ov.t3_enabled
+    out.t3_model = ov.t3_model.clone()
+    host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(out))
 }
 
 priv fn save_override_store(home: str, ov: OverrideStore) needs { Store } {

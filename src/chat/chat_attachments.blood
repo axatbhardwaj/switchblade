@@ -30,7 +30,13 @@ pub enum ChatAttachError {
     TotalTooLarge,
     TooMany,
     Unreadable,
+    /// The chat's backend takes text only, and for a chat with a thread, where to go on instead.
+    TextOnly,
+    TextOnlyThread,
 }
+
+pub const T3_TEXT_ONLY: str = "Attachments aren't supported on T3 Code yet"
+pub const T3_TEXT_ONLY_THREAD: str = "Attachments aren't supported on T3 Code yet — press Ctrl+J to continue in T3 Code"
 
 pub fn ChatAttachError.message(err: ChatAttachError) -> str {
     match err {
@@ -40,6 +46,8 @@ pub fn ChatAttachError.message(err: ChatAttachError) -> str {
         ChatAttachError.TotalTooLarge => "Attachments exceed 16 MiB total"
         ChatAttachError.TooMany => "You can attach up to 4 files"
         ChatAttachError.Unreadable => "Couldn't read image file"
+        ChatAttachError.TextOnly => T3_TEXT_ONLY
+        ChatAttachError.TextOnlyThread => T3_TEXT_ONLY_THREAD
     }
 }
 
@@ -52,6 +60,8 @@ pub fn ChatAttachError.file_message(err: ChatAttachError) -> str {
         ChatAttachError.TotalTooLarge => "Attachments exceed 16 MiB total"
         ChatAttachError.TooMany => "You can attach up to 4 files"
         ChatAttachError.Unreadable => "Couldn't read file"
+        ChatAttachError.TextOnly => T3_TEXT_ONLY
+        ChatAttachError.TextOnlyThread => T3_TEXT_ONLY_THREAD
     }
 }
 
@@ -285,8 +295,10 @@ priv fn chat_has_attachment_path(chat: ChatState, path: str) -> bool {
     false
 }
 
-/// Stage an attachment on `st`, enforcing count, per-file, and combined size limits.
+/// Stage an attachment on `st`, enforcing count, per-file, and combined size limits. A chat that can't send it
+/// doesn't take it, or it would show on a question that went out without it.
 pub fn ChatState.add_attachment(mut st: ChatState, move att: ChatAttachment) -> Result<(), ChatAttachError> {
+    if st.backend is AiBackend.T3Code { return .Err(if st.session_created { ChatAttachError.TextOnlyThread } else { ChatAttachError.TextOnly }) }
     if st.attachments.len() >= CHAT_ATTACH_MAX_COUNT { return .Err(ChatAttachError.TooMany) }
     if att.size_bytes > CHAT_ATTACH_MAX_BYTES { return .Err(ChatAttachError.TooLarge) }
     let total: u64 = 0

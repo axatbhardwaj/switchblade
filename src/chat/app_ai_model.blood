@@ -125,7 +125,7 @@ priv fn app_refresh_ai_model_catalog(mut st: LauncherState) {
 
 /// Follow live CLI edits without discarding text the user is still typing.
 priv fn app_sync_ai_model_page(mut st: LauncherState) {
-    st.chat.configured_model = st.overrides.ai_model.clone()
+    if st.chat.backend is AiBackend.OpenCode { st.chat.configured_model = st.overrides.ai_model.clone() }
     if st.panel.settings.page is SettingsPage.AiModel { editor } {
         if editor.draft == editor.saved || editor.draft == st.overrides.ai_model {
             app_open_ai_model_page(mut st)
@@ -163,7 +163,7 @@ priv fn app_ai_model_save_choice(mut st: LauncherState, ref_str: str, now_ns: u6
     let input: Option<str> = if reset { .None } else { .Some(ref_str.clone()) }
     let note = ai_model_commit(mut st.overrides, input, st.home)
     if note.len() == 0 {
-        st.chat.configured_model = st.overrides.ai_model.clone()
+        if st.chat.backend is AiBackend.OpenCode { st.chat.configured_model = st.overrides.ai_model.clone() }
         app_close_settings_page(mut st)
         app_set_toast(mut st, if reset { "AI command model reset to server default" } else { "Default AI command model saved" }, now_ns)
     }
@@ -200,7 +200,7 @@ priv fn app_ai_model_key(mut st: LauncherState, host: HostHandle, move ed: AiMod
             let input: Option<str> = .Some(ed.draft.clone())
             ed.note = ai_model_commit(mut st.overrides, input, st.home)
             if ed.note.len() == 0 {
-                st.chat.configured_model = st.overrides.ai_model.clone()
+                if st.chat.backend is AiBackend.OpenCode { st.chat.configured_model = st.overrides.ai_model.clone() }
                 app_close_settings_page(mut st)
                 app_set_toast(mut st, "Default AI command model saved", now_ns)
                 return ()
@@ -396,14 +396,18 @@ priv fn chat_picker_row_rect(vi: u64) -> ui.Rect {
 }
 
 priv fn app_chat_picker_open(mut st: LauncherState) {
-    if st.is_live() && !st.live.http.oc.status.models_loaded {
+    let on_t3 = st.chat.backend is AiBackend.T3Code
+    if on_t3 {
+        st.live.t3.probe = true
+        app_ai_sync_server(mut st)
+    } else if st.is_live() && !st.live.http.oc.status.models_loaded {
         st.live.http.oc_pending_probe = true
     }
-    if st.is_live() || st.live.http.oc.status.models.len() > 0 || st.live.http.oc.status.default_model.len() > 0 {
+    if on_t3 { () } else if st.is_live() || st.live.http.oc.status.models.len() > 0 || st.live.http.oc.status.default_model.len() > 0 {
         st.chat.server = st.live.http.oc.status.clone()
     }
     let items = oc_build_model_choices(st.chat.server, "")
-    let cur = ChatState.active_model(st.chat)
+    let cur = chat_picker_current(st.chat)
     let sel: u64 = 0
     for i in 0..items.len() {
         if items[i].ref_str == cur { sel = i; break () }
@@ -418,8 +422,34 @@ priv fn app_chat_picker_close(mut st: LauncherState) {
     st.dirty = true
 }
 
-priv fn app_chat_picker_apply(mut st: LauncherState, host: HostHandle, choice: OcModelChoice, now_ns: u64) needs { Http } {
+/// The row to mark as chosen. A T3 Code thread keeps its model, so there it is the next thread's.
+priv fn chat_picker_current(chat: ChatState) -> str {
+    if chat.backend is AiBackend.T3Code { chat.configured_model.clone() } else { ChatState.active_model(chat) }
+}
+
+priv fn app_chat_picker_apply(mut st: LauncherState, host: HostHandle, choice: OcModelChoice, now_ns: u64) needs { Http, Store } {
     let picked = choice.ref_str.clone()
+    if st.chat.backend is AiBackend.T3Code {
+        if st.is_live() && !app_t3_owns(st) {
+            app_chat_picker_close(mut st)
+            app_set_toast(mut st, if st.live.t3.refusal.len() > 0 { st.live.t3.refusal.clone() } else { T3_MSG_AUTH }, now_ns)
+            return ()
+        }
+        if picked.len() > 0 && !t3_model_ref_ok(picked) {
+            app_chat_picker_close(mut st)
+            app_set_toast(mut st, "That model's name can't be saved, so your choice wasn't changed", now_ns)
+            return ()
+        }
+        st.overrides.t3_model = picked.clone()
+        let saved = !st.is_live() || app_t3_save_lines(st)
+        st.live.http.t3.saved_model = picked.clone()
+        st.live.http.t3.searched = ""
+        st.chat.configured_model = picked
+        app_chat_picker_close(mut st)
+        let when = if !saved { " until Switchblade quits — it couldn't be saved" } else if st.chat.turns.len() > 0 { " · starts with your next new thread" } else { "" }
+        app_set_toast(mut st, "Model: ${choice.title}$when", now_ns)
+        return ()
+    }
     st.chat.model = .Some(picked.clone())
     if st.is_live() && st.chat.session_created {
         let send_ref = if picked.len() > 0 { picked.clone() } else { st.chat.server.default_model.clone() }
@@ -480,7 +510,7 @@ priv fn app_chat_picker_text(mut st: LauncherState, ch: i32) -> bool {
     true
 }
 
-priv fn app_chat_picker_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { Http } {
+priv fn app_chat_picker_click(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { Http, Store } {
     if !st.chat.picker.open { return false }
     let (start, shown) = oc_picker_window(st.chat.picker.items.len(), st.chat.picker.sel, OC_MODEL_PICKER_ROWS)
     let box_r = chat_picker_rect(shown)
@@ -509,9 +539,11 @@ priv fn view_emit_model_choice_row(
     flags: u8,
 ) needs { TextMeasure } {
     let hov = view_track_hover(mut vs, r)
+    // Over Chat's popover the row draws on the overlay, or the popover would cover it.
+    let layer = if (flags & RUN_OV) != 0 { LAYER_OV } else { LAYER_BASE }
     if is_sel || hov {
         let tone = if is_sel { GlassTone.ControlLit } else { GlassTone.Card }
-        view_fill(mut vs, r, clip, 7.0, view_glass_themed(vs.th, tone))
+        view_layer_box(mut vs, r, clip, layer, 7.0, 0.0, view_glass_themed(vs.th, tone), ui.Color.clear())
     }
     let right_pad: f32 = if c.free { 52.0 } else { 12.0 }
     let sub_w: f32 = std.num.min(view_text_w(c.subtitle, TYPE_MICRO, 0) + 8.0, 140.0)
@@ -520,7 +552,7 @@ priv fn view_emit_model_choice_row(
     if is_cur {
         view_emit_icon(
             mut vs, ui.Rect { x: r.x + 8.0, y: r.y + (r.h - 12.0) * 0.5, w: 12.0, h: 12.0 },
-            clip, "checkmark", ICON_SF_SYMBOL, 2, 10.0,
+            clip, "checkmark", ICON_SF_SYMBOL | (flags & RUN_OV), 2, 10.0,
             IconTint.Role { ink: Ink.AccentSoft, state: State.Rest },
         )
     }
@@ -542,7 +574,7 @@ priv fn view_emit_model_choice_row(
     }
     if c.free {
         let badge = ui.Rect { x: r.x + r.w - 44.0, y: r.y + (r.h - 18.0) * 0.5, w: 36.0, h: 18.0 }
-        view_fill(mut vs, badge, clip, 5.0, view_glass_themed(vs.th, GlassTone.ChipActive))
+        view_layer_box(mut vs, badge, clip, layer, 5.0, 0.0, view_glass_themed(vs.th, GlassTone.ChipActive), ui.Color.clear())
         view_ink_text(mut vs, badge, clip, "Free", 10.0, 1, flags | 1, Ink.Ok, State.Rest)
     }
 }

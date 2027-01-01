@@ -610,14 +610,15 @@ test "macOS IME Commit inserts composed UTF-8 in Root and Settings fields while 
         }
     }
 }
-priv layer ClipTickPanel: Panel {
+/// A panel whose every poll reports `ev`.
+priv layer OneEventPanel(ev: ui.HostEvent): Panel {
     fn set_visible(host: HostHandle, visible: bool) { let _ = host; let _ = visible }
     fn set_window_level(host: HostHandle, level: ui.WindowLevel) -> bool { let _ = host; let _ = level; false }
     fn set_height(host: HostHandle, h_pt: u64, sync_tx: bool) { let _ = host; let _ = h_pt; let _ = sync_tx }
     fn poll(host: HostHandle, wait_ms: u64, mut ev_buf: [ui.HostEvent]) -> u64 {
         let _ = host; let _ = wait_ms
         if ev_buf.len() == 0 { return 0 }
-        ev_buf[0] = ui.HostEvent { kind: 1, a: TICK_CLIPBOARD, ..host_event_zero() }
+        ev_buf[0] = ev
         1
     }
     fn should_suppress_blur(host: HostHandle) -> bool { let _ = host; false }
@@ -708,7 +709,7 @@ test "TICK_CLIPBOARD captures six consecutive copies while hidden and stays idle
             // Recording off: TICK_CLIPBOARD must not poll or record.
             std.sim.ClockCtrl.set_mono(1_000_000_000)
             ClipboardSimControl.push_poll_text("copy-1")
-            provide { ClipTickPanel } {
+            provide { OneEventPanel(ui.HostEvent { kind: 1, a: TICK_CLIPBOARD, ..host_event_zero() }) } {
                 app_pump_frame(host, mut st, mut vs, 0, mut events, mut clip)
             }
             assert st.clipboard.items.len() == 0
@@ -729,7 +730,7 @@ test "TICK_CLIPBOARD captures six consecutive copies while hidden and stays idle
                     std.sim.ClockCtrl.advance(1_500_000_000)
                     ClipboardSimControl.push_poll_text("copy-$i")
                 }
-                provide { ClipTickPanel } {
+                provide { OneEventPanel(ui.HostEvent { kind: 1, a: TICK_CLIPBOARD, ..host_event_zero() }) } {
                     app_pump_frame(host, mut st, mut vs, 0, mut events, mut clip)
                 }
                 assert st.clipboard.items.len() == i

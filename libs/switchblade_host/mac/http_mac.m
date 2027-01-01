@@ -25,7 +25,8 @@ static const uint64_t SB_HTTP_DEFAULT_TIMEOUT_MS = 10000uLL, SB_HTTP_MAX_TIMEOUT
 static const uint64_t SB_IMG_MAX_DIM = 4096uLL, SB_IMG_MAX_PIXELS = 16777216uLL;
 static const double SB_HTTP_STREAM_IDLE_SEC = 3600.0;
 #define SB_HTTP_VALID_FLAGS (SWITCHBLADE_HTTP_NO_REDIRECT | SWITCHBLADE_HTTP_STREAM | \
-    SWITCHBLADE_HTTP_STOP_HEAD | SWITCHBLADE_HTTP_PUBLIC_ONLY | SWITCHBLADE_HTTP_RETAIN_METRICS)
+    SWITCHBLADE_HTTP_STOP_HEAD | SWITCHBLADE_HTTP_PUBLIC_ONLY | SWITCHBLADE_HTTP_RETAIN_METRICS | \
+    SWITCHBLADE_HTTP_NO_PROXY)
 
 typedef struct SbHttpFrame { uint64_t host; uint8_t *data; size_t len; struct SbHttpFrame *next; } SbHttpFrame;
 typedef struct SbImgJob { uint64_t host; uint64_t req_id; bool cancelled; struct SbImgJob *next; } SbImgJob;
@@ -721,4 +722,20 @@ uint64_t switchblade_mac_image_to_png(uint64_t host, uint64_t req_id, const uint
         });
         return 1uLL;
     }
+}
+
+// T3 Code sign-in is Linux only.
+uint64_t switchblade_mac_t3_oauth_start(uint64_t host, uint64_t timeout_ms, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)timeout_ms; (void)buf; (void)cap;
+    return 0u;
+}
+
+uint64_t switchblade_mac_t3_oauth_poll(uint64_t host, uint8_t *buf, uint64_t cap) {
+    (void)host; (void)buf; (void)cap;
+    return 0u;
+}
+
+uint64_t switchblade_mac_t3_oauth_cancel(uint64_t host) {
+    (void)host;
+    return 0u;
 }

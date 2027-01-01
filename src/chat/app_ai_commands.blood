@@ -111,7 +111,8 @@ priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: Hos
     let prompt = ai_expand_prompt(template, ctx, input)
     let model = ai_command_model(st.catalog.exts, cmd, st.overrides.ai_model)
     app_ai_cancel_paste(mut st, host)
-    app_chat_stop(mut st, host, now_ns)
+    // A T3 Code answer doesn't share OpenCode's wire, so it keeps going while it is set aside.
+    if st.chat.backend is AiBackend.OpenCode { app_chat_stop(mut st, host, now_ns) }
     st.live.ai.seq = st.live.ai.seq + 1
     let chat = ChatState.new(st.chat.gen)
     chat.run_sid = ai_run_sid(now_epoch_s().to_u64(), st.live.ai.seq)
@@ -199,20 +200,21 @@ priv fn app_ai_dismiss_result(mut st: LauncherState, host: HostHandle, end: AiRu
         app_oc_delete(mut st, host, sid)
     }
     st.chat = stash
+    if st.chat.backend is AiBackend.T3Code { app_ai_sync_server(mut st) }
     st.dirty = true
 }
 
 /// Continue in Chat: the result becomes the Ask AI thread and keeps its session; the set-aside thread
 /// goes the way New Thread sends it.
-priv fn app_ai_continue_in_chat(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+priv fn app_ai_continue_in_chat(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     let old = match st.live.ai.stash {
         .Some(c) => c.clone()
         .None => return ()
     }
     st.live.ai.stash = .None
+    app_t3_note_dropped(mut st, old, true)
     if !ChatState.is_adopted(old) && (old.turns.len() > 0 || old.session_created) {
-        let old_sid = ChatState.session_id(old)
-        app_oc_delete(mut st, host, old_sid)
+        app_ai_drop_session(mut st, host, old.backend, ChatState.session_id(old), now_ns)
     }
     let cur_sid = ChatState.session_id(st.chat)
     host_ai_unrestrict(mut st, host, cur_sid)

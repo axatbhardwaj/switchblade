@@ -1,0 +1,197 @@
+/// The live T3 Code model catalog: decodes `orchestrator_capabilities` across every signed-in account
+/// and maps a picked `instance/model#value` back to a typed `modelSelection`. Never hardcodes a list.
+namespace switchblade
+
+priv const T3_MODEL_REF_MAX: u64 = 1_000
+/// Preferred when nothing is saved: the fastest cold start measured on the live server.
+priv const T3_FAST_INSTANCE: str = "claudeAgent"
+priv const T3_FAST_MODEL: str = "claude-haiku-5-5"
+
+/// One runnable model on one provider account.
+pub struct T3ModelEntry {
+    pub instance_id: str
+    pub model_id: str
+    pub label: str
+    /// The provider's own option name for effort (`effort`, `reasoningEffort`, `thought_level`, `variant`), or "".
+    pub option_key: str = ""
+    /// Option values as shown and stored, in the server's order.
+    pub values: Vec<str> = []
+    /// The same values as JSON, so a boolean goes back as a boolean.
+    pub typed: Vec<str> = []
+}
+
+pub struct T3Catalog {
+    pub loaded: bool = false
+    pub entries: Vec<T3ModelEntry> = []
+    /// Models the server left out of its short list.
+    pub omitted: u64 = 0
+}
+
+priv fn t3m_is_effort_key(id: str) -> bool {
+    match id {
+        "effort" | "reasoningEffort" | "thought_level" | "variant" => true
+        _ => false
+    }
+}
+
+/// Lower is cheaper; an unknown value ranks after every known one.
+priv fn t3m_effort_rank(value: str) -> u64 {
+    match value {
+        "none" | "off" => 0
+        "minimal" => 1
+        "low" => 2
+        "medium" => 3
+        "high" => 4
+        "xhigh" => 5
+        "max" => 6
+        "ultra" => 7
+        _ => 100
+    }
+}
+
+priv fn t3m_decode_model(instance_id: str, v: std.json.Value) -> Option<T3ModelEntry> {
+    let model_id = json_str(v, "id")
+    if model_id.len() == 0 || model_id.contains("#") { return .None }
+    let label = json_trimmed(v, "label")
+    let entry = T3ModelEntry { instance_id: instance_id.clone(), model_id: model_id.clone(), label: if label.len() > 0 { label } else { model_id } }
+    if json_get(v, "options") is .Some(std.json.Value.List { items }) {
+        for oi in 0..items.len() {
+            let opt = items[oi]
+            let id = json_str(opt, "id")
+            if entry.option_key.len() > 0 || !t3m_is_effort_key(id) { continue }
+            if json_get(opt, "values") is .Some(std.json.Value.List { items: values }) {
+                for vi in 0..values.len() {
+                    match values[vi] {
+                        std.json.Value.Str { value } => if value.len() > 0 {
+                            entry.values.push(value.clone())
+                            entry.typed.push(jstr(value))
+                        }
+                        std.json.Value.Bool { value } => {
+                            entry.values.push(jbool(value).clone())
+                            entry.typed.push(jbool(value).clone())
+                        }
+                        _ => ()
+                    }
+                }
+                if entry.values.len() > 0 { entry.option_key = id }
+            }
+        }
+    }
+    .Some(entry)
+}
+
+/// Decode a capabilities result, keeping only accounts that can run a turn now.
+priv fn t3_decode_catalog(v: std.json.Value) -> Option<T3Catalog> {
+    let providers = match json_get(v, "providers") {
+        .Some(std.json.Value.List { items }) => items
+        _ => return .None
+    }
+    let cat = T3Catalog { loaded: true }
+    for pi in 0..providers.len() {
+        let p = providers[pi]
+        let instance_id = json_str(p, "providerInstanceId")
+        // The saved form is `account/model#option`, so an account name can't hold its separators.
+        if instance_id.len() == 0 || instance_id.contains("/") || instance_id.contains("#") || !json_bool(p, "canRunChildTask", false) { continue }
+        cat.omitted = cat.omitted + json_u64(p, "omittedModels", 0)
+        if json_get(p, "models") is .Some(std.json.Value.List { items }) {
+            for mi in 0..items.len() { if t3m_decode_model(instance_id, items[mi]) is .Some(e) { cat.entries.push(e) } }
+        }
+    }
+    .Some(cat)
+}
+
+/// Add the models a `search` call found that the short list left out.
+pub fn T3Catalog.merge(mut cat: T3Catalog, found: T3Catalog) {
+    for e in found.entries {
+        let known = cat.entries.any(|k: T3ModelEntry| -> bool { k.instance_id == e.instance_id && k.model_id == e.model_id })
+        if !known {
+            cat.entries.push(e.clone())
+            if cat.omitted > 0 { cat.omitted = cat.omitted - 1 }
+        }
+    }
+}
+
+priv fn t3m_base_ref(e: T3ModelEntry) -> str { "${e.instance_id}/${e.model_id}" }
+
+/// The entry `ref_str` names, with its option index when it has one.
+priv fn t3m_find(cat: T3Catalog, ref_str: str) -> Option<(T3ModelEntry, Option<u64>)> {
+    let (base, value) = oc_split_model_ref(ref_str)
+    for e in cat.entries {
+        if t3m_base_ref(e) != base { continue }
+        if value.len() == 0 { return .Some((e.clone(), .None)) }
+        for i in 0..e.values.len() { if e.values[i] == value { return .Some((e.clone(), .Some(i))) } }
+        return .None
+    }
+    .None
+}
+
+priv fn t3m_lowest_ref(e: T3ModelEntry) -> str {
+    let best: Option<u64> = .None
+    for i in 0..e.values.len() {
+        let better = match best {
+            .Some(b) => t3m_effort_rank(e.values[i]) < t3m_effort_rank(e.values[b])
+            .None => true
+        }
+        if better { best = .Some(i) }
+    }
+    if best is .Some(b) { "${t3m_base_ref(e)}#${e.values[b]}" } else { t3m_base_ref(e) }
+}
+
+/// The model used when none is saved: the main account's Haiku at its lowest effort, else the first runnable
+/// model at its lowest. A Haiku on another account doesn't come first.
+pub fn T3Catalog.default_ref(cat: T3Catalog) -> str {
+    for e in cat.entries { if e.instance_id == T3_FAST_INSTANCE && e.model_id == T3_FAST_MODEL { return t3m_lowest_ref(e) } }
+    if cat.entries.len() > 0 { t3m_lowest_ref(cat.entries[0]) } else { "" }
+}
+
+/// True when the catalog can still be hiding `saved`, so a search has to run before calling it unavailable.
+pub fn T3Catalog.needs_search(cat: T3Catalog, saved: str) -> bool {
+    saved.len() > 0 && cat.omitted > 0 && (t3m_find(cat, saved) is .None)
+}
+
+/// The ref to launch with, and whether the saved one had to be replaced.
+pub fn T3Catalog.resolve(cat: T3Catalog, saved: str) -> (str, bool) {
+    if saved.len() > 0 && t3m_find(cat, saved) is .Some { return (saved.clone(), false) }
+    (cat.default_ref(), saved.len() > 0)
+}
+
+/// `account/model`, with an optional `#option`: what the settings file can store and read back exactly. The
+/// picker refuses anything else, so no choice is ever dropped on the way to disk.
+priv fn t3_model_ref_ok(raw: str) -> bool {
+    if raw.len() < 3 || raw.len() > T3_MODEL_REF_MAX || std.text.trim(raw) != raw { return false }
+    for i in 0..raw.len() { if raw.byte(i) < ' ' || raw.byte(i) == 0x7f { return false } }
+    let slash = find_byte_at(raw, '/', 0) ?? return false
+    let hash = find_byte_at(raw, '#', 0) ?? raw.len()
+    slash > 0 && hash > slash + 1 && hash + 1 != raw.len()
+}
+
+/// The search term for a saved ref: its model id, without the account or option.
+priv fn t3_model_search_term(saved: str) -> str {
+    let (base, _) = oc_split_model_ref(saved)
+    match find_byte_at(base, '/', 0) {
+        .Some(i) => base[(i + 1)..base.len()].clone()
+        .None => base
+    }
+}
+
+/// `modelSelection` JSON for `ref_str`, or `None` when the catalog doesn't have it.
+pub fn T3Catalog.selection_json(cat: T3Catalog, ref_str: str) -> Option<str> {
+    let (e, ix) = t3m_find(cat, ref_str) ?? return .None
+    let opts = if ix is .Some(i) { ",\"options\":{${jstr(e.option_key)}:${e.typed[i]}}" } else { "" }
+    .Some("{\"instanceId\":${jstr(e.instance_id)},\"model\":${jstr(e.model_id)}$opts}")
+}
+
+/// The catalog as the shared picker reads it: raw option values become `#variant` rows.
+pub fn T3Catalog.picker_models(cat: T3Catalog) -> Vec<OcModelInfo> {
+    let out: Vec<OcModelInfo> = []
+    for e in cat.entries {
+        out.push(OcModelInfo { provider_id: e.instance_id.clone(), id: e.model_id.clone(), name: e.label.clone(), variants: e.values.clone() })
+    }
+    out
+}
+
+/// Display name for `ref_str` (`Claude Haiku · low`), or "" when unknown.
+pub fn T3Catalog.label_for(cat: T3Catalog, ref_str: str) -> str {
+    let (e, ix) = t3m_find(cat, ref_str) ?? return ""
+    if ix is .Some(i) { "${e.label} · ${e.values[i]}" } else { e.label }
+}

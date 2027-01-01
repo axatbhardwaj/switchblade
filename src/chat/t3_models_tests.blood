@@ -1,0 +1,79 @@
+/// The live T3 Code model catalog: several accounts, typed options, omitted models and the saved choice.
+namespace switchblade
+
+priv const T3T_CAPS: str = "{\"providers\":[{\"providerInstanceId\":\"codex\",\"driverKind\":\"codex\",\"canRunChildTask\":true,\"models\":[{\"id\":\"example-codex\",\"label\":\"Example Codex\",\"options\":[{\"id\":\"reasoningEffort\",\"values\":[\"medium\",\"low\",\"high\"]}]}]},{\"providerInstanceId\":\"claudeAgent\",\"canRunChildTask\":true,\"omittedModels\":2,\"models\":[{\"id\":\"claude-haiku-5-5\",\"options\":[{\"id\":\"effort\",\"values\":[\"medium\",\"low\"]}]}]},{\"providerInstanceId\":\"claude-second\",\"canRunChildTask\":true,\"models\":[{\"id\":\"claude-haiku-5-5\",\"options\":[{\"id\":\"effort\",\"values\":[\"low\"]}]}]},{\"providerInstanceId\":\"example-toggle\",\"canRunChildTask\":true,\"models\":[{\"id\":\"plain\"},{\"id\":\"toggle\",\"options\":[{\"id\":\"fast\",\"values\":[true]},{\"id\":\"variant\",\"values\":[false,true]}]}]},{\"providerInstanceId\":\"signed-out\",\"canRunChildTask\":false,\"omittedModels\":9,\"models\":[{\"id\":\"hidden\"}]}]}"
+
+priv fn t3t_catalog() -> T3Catalog {
+    match json_parse(T3T_CAPS) {
+        .Some(v) => t3_decode_catalog(v) ?? T3Catalog {}
+        .None => T3Catalog {}
+    }
+}
+
+test "every runnable account keeps its own models, option name and raw values" {
+    let cat = t3t_catalog()
+    assert cat.loaded && cat.entries.len() == 5 && cat.omitted == 2
+    assert !cat.entries.any(|e: T3ModelEntry| -> bool { e.instance_id == "signed-out" })
+    assert cat.selection_json("claude-second/claude-haiku-5-5#low") == .Some("{\"instanceId\":\"claude-second\",\"model\":\"claude-haiku-5-5\",\"options\":{\"effort\":\"low\"}}")
+    assert cat.selection_json("codex/example-codex#high") == .Some("{\"instanceId\":\"codex\",\"model\":\"example-codex\",\"options\":{\"reasoningEffort\":\"high\"}}")
+    // A boolean goes back as a boolean, and a model without a picked value sends no options.
+    assert cat.selection_json("example-toggle/toggle#true") == .Some("{\"instanceId\":\"example-toggle\",\"model\":\"toggle\",\"options\":{\"variant\":true}}")
+    assert cat.selection_json("example-toggle/plain") == .Some("{\"instanceId\":\"example-toggle\",\"model\":\"plain\"}")
+    assert cat.selection_json("codex/example-codex#ultra") is .None && cat.selection_json("codex/gone") is .None
+}
+
+test "the shared picker lists each account's raw values as variants" {
+    let models = t3t_catalog().picker_models()
+    assert models[0].provider_id == "codex" && models[0].variants == ["medium", "low", "high"]
+    let items = oc_build_model_choices(OcServerStatus { backend_name: "T3 Code", models_loaded: true, models }, "second low")
+    assert items.len() == 1 && items[0].ref_str == "claude-second/claude-haiku-5-5#low"
+}
+
+test "without a saved model the fastest known one runs at its lowest effort" {
+    assert t3t_catalog().default_ref() == "claudeAgent/claude-haiku-5-5#low"
+    // Another account's Haiku isn't a stand-in for the preferred one. The first model that runs is.
+    let signed_out = t3t_catalog()
+    signed_out.entries.retain(|e: T3ModelEntry| -> bool { e.instance_id != "claudeAgent" })
+    assert signed_out.entries.any(|e: T3ModelEntry| -> bool { e.model_id == "claude-haiku-5-5" }) && signed_out.default_ref() == "codex/example-codex#low"
+    assert signed_out.selection_json(signed_out.default_ref()) == .Some("{\"instanceId\":\"codex\",\"model\":\"example-codex\",\"options\":{\"reasoningEffort\":\"low\"}}")
+    let other = t3t_catalog()
+    other.entries.retain(|e: T3ModelEntry| -> bool { e.model_id != "claude-haiku-5-5" })
+    assert other.default_ref() == "codex/example-codex#low"
+    assert T3Catalog {}.default_ref() == ""
+}
+
+test "a saved model the short list hides is searched for before it is called unavailable" {
+    let cat = t3t_catalog()
+    assert !cat.needs_search("") && !cat.needs_search("codex/example-codex#low")
+    assert cat.needs_search("claudeAgent/example-rare#high") && t3_model_search_term("claudeAgent/example-rare#high") == "example-rare"
+    let found = "{\"providers\":[{\"providerInstanceId\":\"claudeAgent\",\"canRunChildTask\":true,\"models\":[{\"id\":\"example-rare\",\"options\":[{\"id\":\"effort\",\"values\":[\"high\"]}]}]}]}"
+    let extra = match json_parse(found) { .Some(v) => t3_decode_catalog(v) ?? T3Catalog {}, .None => T3Catalog {} }
+    T3Catalog.merge(mut cat, extra)
+    assert cat.entries.len() == 6 && cat.omitted == 1
+    let (kept, replaced) = cat.resolve("claudeAgent/example-rare#high")
+    assert kept == "claudeAgent/example-rare#high" && !replaced
+    let (fallback, was_replaced) = cat.resolve("claudeAgent/removed#high")
+    assert fallback == "claudeAgent/claude-haiku-5-5#low" && was_replaced
+}
+
+test "the T3 Code model and connection persist apart from the OpenCode model" {
+    let o = OverrideStore.new()
+    assert !o.t3_enabled && !OverrideStore.encode_tsv(o).contains("T3")
+    o.ai_model = "example/open-model"
+    o.t3_enabled = true
+    o.t3_model = "claude-second/claude-haiku-5-5#low"
+    let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(o))
+    assert back.t3_enabled && back.t3_model == "claude-second/claude-haiku-5-5#low" && back.ai_model == "example/open-model"
+    back.t3_enabled = false
+    let off = OverrideStore.decode_tsv(OverrideStore.encode_tsv(back))
+    assert !off.t3_enabled && off.t3_model == back.t3_model && off.ai_model == back.ai_model
+}
+
+test "a T3 Code model id with spaces survives a restart, and an OpenCode one is still refused" {
+    let o = OverrideStore.new()
+    o.t3_model = "claude-second/Example Model 2#high"
+    o.ai_model = "example/open model"
+    let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(o))
+    assert back.t3_model == "claude-second/Example Model 2#high" && back.ai_model == ""
+    for bad in ["claude-second/a\tb", "/x y", "x y/", " "] { assert !t3_model_ref_ok(bad) }
+}

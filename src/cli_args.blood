@@ -143,6 +143,7 @@ proofs (synthetic data only):
                                translate-long, translate-hover or translate-fallback; over Speedtest, speedtest-idle,
                                speedtest-start, speedtest-running, speedtest-partial, speedtest-ookla or speedtest-failed;
                                over GIF, gif-empty, gif-long, gif-converting or gif-failed;
+                               over Chat, t3-answer, t3-picker, t3-approval, t3-stopping, t3-offline or t3-reconnect;
                                over Root with a crypto query, quote-mixed (BTC), quote-loading or quote-unavailable
   --settings-tab SECTION       open Settings on a tab: general, search, appearance, hotkeys, clipboard,
                                extensions, opencode, permissions, updates, labs

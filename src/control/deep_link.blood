@@ -259,8 +259,9 @@ pub fn deep_link_action_policy(action: SystemAction) -> DeepLinkPolicy {
             DeepLinkPolicy.Stage
         }
 
-        // Refused outright: software installation and download-then-open are drive-by browser vectors.
-        SystemAction.InstallUpdate | SystemAction.OpenLatestDownload => DeepLinkPolicy.Deny
+        // Refused outright: software installation and download-then-open are drive-by browser vectors, and a
+        // link must never start a T3 Code sign-in, stop its runs or revoke its credential.
+        SystemAction.T3Connect | SystemAction.T3Disconnect | SystemAction.InstallUpdate | SystemAction.OpenLatestDownload => DeepLinkPolicy.Deny
     }
 }
 

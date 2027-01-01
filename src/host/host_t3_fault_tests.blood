@@ -1,0 +1,215 @@
+/// The launcher table again, in a world where something outside fails during the action, and a census that keeps
+/// every call to the outside tied to a test that breaks it. Synthetic data only.
+namespace switchblade
+
+/// What goes wrong outside while the action runs, and for one and a half seconds after it. Then all is well.
+@derive(Copy, Eq)
+enum T3World { Healthy, PoolFull, DiskFull, ClockBack, ClockAhead }
+
+priv fn t3h_world_name(w: T3World) -> str {
+    match w {
+        T3World.Healthy => "all is well"
+        T3World.PoolFull => "no request can leave"
+        T3World.DiskFull => "nothing can be written"
+        T3World.ClockBack => "the clock jumps back an hour"
+        T3World.ClockAhead => "the clock jumps ahead 31 days"
+    }
+}
+
+/// Marks a refused write in the simulated request log, so a test can prove that the fault happened.
+priv const T3H_WRITE_REFUSED: u64 = 999_999_999
+
+priv layer StoreFull: Store needs { HttpSimControl } {
+    fn write_config(home: str, name: str, text: str) -> bool { let _ = home; let _ = name; let _ = text; false }
+    fn read_config(home: str, name: str) -> ConfigRead { let _ = home; let _ = name; ConfigRead.Missing }
+    fn read_private(path: str) -> str { let _ = path; "" }
+    fn read_private_checked(path: str) -> ConfigRead { let _ = path; ConfigRead.Missing }
+    fn write_private(path: str, text: str) -> bool {
+        let _ = path
+        let _ = text
+        HttpSimControl.record_cancel(T3H_WRITE_REFUSED)
+        false
+    }
+    fn unlink(path: str) { let _ = path }
+}
+
+/// Real monotonic time under a wall clock that was moved by `shift_s`.
+priv layer T3WallMoved(shift_s: i64, start: std.time.Timestamp): std.sys.Clock {
+    fn now() -> u64 { std.perf.now_ns() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: start.ns + shift_s * 1_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "every conversation state survives every key while requests, writes or the clock fail" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_fault")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let home = resolve_store_home("/synthetic", tmp)
+            let broken: Vec<str> = []
+            for world in [T3World.PoolFull, T3World.DiskFull, T3World.ClockBack, T3World.ClockAhead] {
+                let hits: u64 = 0
+                for ci in 0..T3H_CARDS.len() { for aside in [false, true] { for ai in 0..T3H_ACTS.len() {
+                    let st = t3t_launcher(ViewMode.Chat)
+                    st.home = home.clone()
+                    st.live.t3.home = st.home.clone()
+                    assert app_t3_claim(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
+                    let found = t3h_cell(mut st, T3H_CARDS[ci], aside, T3H_ACTS[ai], world)
+                    app_t3_disown(mut st)
+                    let hit = match world {
+                        T3World.PoolFull => HttpSimControl.refused() > 0
+                        T3World.DiskFull => HttpSimControl.cancelled_ids().contains(T3H_WRITE_REFUSED)
+                        _ => true
+                    }
+                    if hit { hits = hits + 1 }
+                    for b in found { broken.push("${t3h_world_name(world)}: ${t3h_card_name(T3H_CARDS[ci])}${if aside { " (aside)" } else { "" }} / ${t3h_act_name(T3H_ACTS[ai])}: $b") }
+                } } }
+                let _ = std.os.eprint("  ${t3h_world_name(world)}: the fault happened in $hits stories\n") ?? ()
+                if hits < 40 { broken.push("${t3h_world_name(world)}: the fault hardly ever happened") }
+            }
+            if broken.len() > 0 { let _ = std.os.eprint("${broken.len()} broken rules\n") ?? () }
+            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
+            assert broken.len() == 0
+        }
+    }
+}
+
+/// The port for the sign-in reply is taken, or the listener can't start.
+priv layer T3OAuthOut: T3OAuth {
+    fn start(host: HostHandle, timeout_ms: u64) -> Option<T3OAuthFlow> { let _ = host; let _ = timeout_ms; .None }
+    fn poll(host: HostHandle) -> T3Callback { let _ = host; T3Callback.Failed }
+    fn cancel(host: HostHandle) { let _ = host }
+}
+
+test "a sign-in that can't listen for its reply changes nothing and can be tried again" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_listen")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for lost in [false, true] {
+                HttpSimControl.reset()
+                let st = test_launcher(ViewMode.Root, false)
+                st.home = resolve_store_home("/synthetic", tmp)
+                st.platform = Platform.Linux
+                st.visible = true
+                st.overrides.t3_enabled = lost
+                assert save_t3_lines(st.home, st.overrides)
+                app_t3_init(mut st, host, std.sys.Clock.now())
+                let before = st.live.http.t3.conn
+                app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+                provide { T3OAuthOut, PluginEntropyLive } { app_t3_tick(mut st, host, std.sys.Clock.now()) }
+                assert st.overlay.toast.contains("Couldn't start") && t3t_bodies().len() == 0
+                assert st.live.http.t3.conn == before && st.live.http.t3.auth is .None && st.overrides.t3_enabled == lost
+                provide { T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+                    app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+                    app_t3_tick(mut st, host, std.sys.Clock.now())
+                }
+                assert st.live.http.t3.conn == T3Conn.Authorizing
+                app_t3_shutdown(mut st, host)
+            }
+        }
+    }
+}
+
+// --- Census ---
+
+/// Every call the T3 files make to the outside, and the test that makes it fail. "-" has no result to get wrong.
+priv const T3H_OUTSIDE: Vec<(str, str)> = [
+    ("host_http_send", "every conversation state survives every key while requests, writes or the clock fail"),
+    ("host_http_cancel", "Disconnect wins at every stage of a sign-in, and Connect starts it over cleanly"),
+    ("host_write_private_path", "every conversation state survives every key while requests, writes or the clock fail"),
+    ("host_unlink_file", "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing"),
+    ("Store.read_private_checked", "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing"),
+    ("save_t3_lines", "a disconnect that can't be saved says it comes back, and unreadable settings revoke nothing"),
+    ("load_override_store", "taking over with unreadable settings touches no sign-in"),
+    ("now_epoch_s", "every conversation state survives every key while requests, writes or the clock fail"),
+    ("plugin.host.Entropy.bytes", "no question leaves without a random request id"),
+    ("T3OAuth.start", "a sign-in that can't listen for its reply changes nothing and can be tried again"),
+    ("T3OAuth.poll", "a wrong issuer, a refusal and a timeout end the sign-in where it started"),
+    ("T3OAuth.cancel", "-"),
+    ("open_url_opened", "Open in T3 Code releases the thread only when a browser or the clipboard took it"),
+    ("host_write_clipboard_as", "Open in T3 Code releases the thread only when a browser or the clipboard took it"),
+    ("host_notify_timer", "a warning about a leftover access stays until it was really on screen"),
+    ("app_hide", "-"),
+    ("app_chat_new_thread", "-"),
+    ("oca_ensure_dir_0700", "Disconnect tells the truth when the private folder can't be used"),
+    ("std.sys.set_file_mode", "a start checks the private folder like Connect does"),
+    ("std.sys.Fs.lock", "a second launcher leaves the first one's runs and files alone, and takes over once it is gone"),
+    ("std.sys.Fs.lstat", "whatever takes the folder's place is never touched, and no access is left behind unseen"),
+    ("std.sys.Fs.stat_fd", "whatever takes the folder's place is never touched, and no access is left behind unseen"),
+    ("std.sys.Fs.open", "no damaged private file is ever overwritten, and no credential is ever lost"),
+    ("std.sys.Fs.read_at", "no damaged private file is ever overwritten, and no credential is ever lost"),
+    ("std.sys.Fs.close_quiet", "-"),
+]
+
+/// The dotted name that ends right before `end`, or "".
+priv fn t3h_name_before(line: str, end: u64) -> str {
+    let from = end
+    while from > 0 && (std.text.is_ascii_alnum(line.byte(from - 1)) || line.byte(from - 1) == '_' || line.byte(from - 1) == '.') { from = from - 1 }
+    line[from..end].clone()
+}
+
+/// Functions outside the T3 files that need a service, so calling one can fail for reasons outside.
+priv fn t3h_note_needy(text: str, mut out: Vec<str>) {
+    for line in std.text.split(text, "\n") {
+        if !line.contains("needs {") || !line.contains("fn ") { continue }
+        for i in 1..line.len() { if line.byte(i) == '(' {
+            out.push(t3h_name_before(line, i))
+            break ()
+        } }
+    }
+}
+
+test "every call T3 Code makes to the outside has a test that breaks it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let needy: Vec<str> = []
+        let own: Vec<str> = []
+        let titles = ""
+        let calls: Vec<str> = []
+        for e in std.sys.Fs.list("src")? {
+            if !(e.kind is std.sys.FileKind.Dir) { continue }
+            let dir = "src/${e.name}"
+            for f in std.sys.Fs.list(dir)? {
+                if !f.name.ends_with(".blood") { continue }
+                let text = std.sys.Fs.read_text("$dir/${f.name}")?
+                let t3 = f.name.starts_with("t3_") || f.name.starts_with("host_t3")
+                if f.name.ends_with("_tests.blood") {
+                    if t3 { titles = "$titles$text" }
+                    continue
+                }
+                // The listener service is the outside.
+                if !t3 || f.name == "t3_oauth_service.blood" {
+                    t3h_note_needy(text, mut needy)
+                    continue
+                }
+                t3h_note_needy(text, mut own)
+                for line in std.text.split(text, "\n") {
+                    if std.text.trim(line).starts_with("//") { continue }
+                    for i in 1..line.len() { if line.byte(i) == '(' {
+                        let name = t3h_name_before(line, i)
+                        if name.len() > 0 && !calls.contains(name) { calls.push(name) }
+                    } }
+                }
+            }
+        }
+        let bad: Vec<str> = []
+        let met: Vec<str> = []
+        for c in calls {
+            let service = c.starts_with("std.sys.") || c.starts_with("plugin.host.") || c.starts_with("switchblade_host.") || ["Store.", "T3OAuth.", "Http.", "Clipboard.", "Shell.", "Notify."].any(|p: str| -> bool { c.starts_with(p) })
+            if !service && (!needy.contains(c) || own.contains(c)) { continue }
+            met.push(c.clone())
+            if !T3H_OUTSIDE.any(|o: (str, str)| -> bool { o.0 == c }) { bad.push("$c has no test that breaks it") }
+        }
+        for (name, title) in T3H_OUTSIDE {
+            if !met.contains(name) { bad.push("$name isn't called any more") }
+            if title != "-" && !titles.contains("test \"$title\"") { bad.push("$name names a test that doesn't exist: $title") }
+        }
+        for b in bad { let _ = std.os.eprint("  $b\n") ?? () }
+        assert bad.len() == 0
+    }
+}

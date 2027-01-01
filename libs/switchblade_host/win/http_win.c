@@ -62,7 +62,7 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 #define SB_HTTP_VALID_FLAGS ((uint64_t)( \
     SWITCHBLADE_HTTP_NO_REDIRECT | SWITCHBLADE_HTTP_STREAM | \
     SWITCHBLADE_HTTP_STOP_HEAD | SWITCHBLADE_HTTP_PUBLIC_ONLY | \
-    SWITCHBLADE_HTTP_RETAIN_METRICS))
+    SWITCHBLADE_HTTP_RETAIN_METRICS | SWITCHBLADE_HTTP_NO_PROXY))
 
 typedef struct {
     bool        active;

@@ -1,0 +1,184 @@
+/// T3 Code wire framing over the shared HTTP host: loopback-only request specs, JSON-RPC tool calls,
+/// and one typed reply for every way a call can end. Pure: it never sends and never logs.
+namespace switchblade
+
+/// v1 talks to the local server only.
+priv const T3_ORIGIN: str = "http://127.0.0.1:3773"
+priv const T3_MCP_URL: str = "http://127.0.0.1:3773/mcp"
+priv const T3_PROTOCOL: str = "2025-06-18"
+priv const T3_HTTP_FLAGS: u64 = HTTP_NO_REDIRECT | HTTP_NO_PROXY
+/// T3 trims every item to 500 characters unless asked for more.
+priv const T3_MAX_CHARS: u64 = 20_000
+priv const T3_CALL_TIMEOUT_MS: u64 = 15_000
+priv const T3_WAIT_SLICE_MS: u64 = 5_000
+priv const T3_MAX_BYTES: u64 = 4_194_304
+priv const T3_SESSION_MAX: u64 = 256
+priv const T3_FAILURE_TAG: str = "OrchestratorMcpFailure"
+
+/// The negotiated MCP session. `ready` once `initialize` and `notifications/initialized` both landed.
+pub struct T3Session {
+    pub ready: bool = false
+    pub id: str = ""
+    pub protocol: str = ""
+}
+
+/// How one request ended.
+pub enum T3Reply {
+    /// A tool result, or the raw JSON body of an OAuth or `initialize` request.
+    Data { value: std.json.Value },
+    /// The server read the request and refused it.
+    Failure { code: str, msg: str },
+    /// The MCP session is gone; the request did not run.
+    SessionLost,
+    Unauthorized,
+    /// Nothing is listening, or the connection dropped. The request may still have run.
+    Unreachable,
+    /// The request never left Switchblade, so it says nothing about the server.
+    NotSent,
+    /// No usable answer. The request may still have run.
+    Unknown { msg: str },
+}
+
+/// A request spec for a path on the local T3 Code server, or `None` for any other origin.
+priv fn t3_spec(url: str, content_type: str, move headers: Vec<HttpHeader>, timeout_ms: u64) -> Option<HttpSpec> {
+    if !url.starts_with("$T3_ORIGIN/") { return .None }
+    headers.push(HttpHeader { name: "Content-Type", value: content_type.clone() })
+    .Some(HttpSpec { method: "POST", url: url.clone(), flags: T3_HTTP_FLAGS, timeout_ms, max_bytes: T3_MAX_BYTES, headers })
+}
+
+/// Headers for `/mcp`: the bearer token, plus the session and protocol once `initialize` answered.
+priv fn t3_mcp_headers(token: str, session: T3Session) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = [
+        HttpHeader { name: "Authorization", value: "Bearer $token" },
+        HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
+    ]
+    if session.protocol.len() > 0 { out.push(HttpHeader { name: "MCP-Protocol-Version", value: session.protocol.clone() }) }
+    if session.id.len() > 0 { out.push(HttpHeader { name: "Mcp-Session-Id", value: session.id.clone() }) }
+    out
+}
+
+priv fn t3_init_body(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"initialize\",\"params\":{\"protocolVersion\":${jstr(T3_PROTOCOL)},\"capabilities\":{},\"clientInfo\":{\"name\":\"Switchblade\",\"version\":${jstr(SWITCHBLADE_VERSION)}}}}"
+}
+
+priv const T3_INITIALIZED_BODY: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+
+/// A `tools/call` request; `args` is an encoded JSON object.
+priv fn t3_call_body(id: u64, tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${jstr(tool)},\"arguments\":$args}}"
+}
+
+/// A session id is visible ASCII only (the MCP grammar), so it can never split a header.
+priv fn t3_session_id_ok(id: str) -> bool {
+    if id.len() == 0 || id.len() > T3_SESSION_MAX { return false }
+    for i in 0..id.len() { if id.byte(i) <= ' ' || id.byte(i) > '~' { return false } }
+    true
+}
+
+/// The `data:` payload of the SSE event answering `id`, or "" when the stream holds none.
+priv fn t3_sse_message(body: str, id: u64) -> str {
+    let data = ""
+    let lines = std.text.split(body, "\n")
+    for i in 0..(lines.len() + 1) {
+        let line = if i < lines.len() { strip_cr(lines[i]) } else { "" }
+        if line.starts_with("data:") {
+            let from: u64 = if line.len() > 5 && line.byte(5) == ' ' { 6 } else { 5 }
+            if data.len() > 0 { data.push("\n") }
+            data.push(line[from..line.len()])
+        } else if line.len() == 0 && data.len() > 0 {
+            if json_parse(data) is .Some(v) && json_u64(v, "id", 0) == id { return data }
+            data = ""
+        }
+    }
+    ""
+}
+
+/// The typed failure in a tool payload, if it is one.
+priv fn t3_payload_failure(v: std.json.Value) -> Option<T3Reply> {
+    if json_str(v, "_tag") != T3_FAILURE_TAG { return .None }
+    let code = json_str(v, "code")
+    .Some(T3Reply.Failure { code: if code.len() > 0 { code } else { "unknown" }, msg: json_str(v, "message") })
+}
+
+/// Unwrap a `tools/call` result: `structuredContent`, else the first text block as JSON.
+priv fn t3_tool_result(result: std.json.Value) -> T3Reply {
+    let payload: Option<std.json.Value> = .None
+    let text = ""
+    if json_get(result, "structuredContent") is .Some(sc) && sc is std.json.Value.Object { .. } { payload = .Some(sc) }
+    if json_get(result, "content") is .Some(std.json.Value.List { items }) && items.len() > 0 {
+        text = json_str(items[0], "text")
+        if payload is .None && json_parse(text) is .Some(v) && v is std.json.Value.Object { .. } { payload = .Some(v) }
+    }
+    if payload is .Some(p) && t3_payload_failure(p) is .Some(fail) { return fail }
+    if json_bool(result, "isError", false) { return T3Reply.Failure { code: "tool_error", msg: text } }
+    match payload {
+        .Some(p) => T3Reply.Data { value: p }
+        .None => T3Reply.Unknown { msg: "T3 Code sent an answer Switchblade can't read" }
+    }
+}
+
+/// Decode a finished HTTP event. `id` is the JSON-RPC id for `/mcp` calls, or 0 for plain JSON endpoints.
+priv fn t3_decode(ev: HttpEvent, id: u64) -> T3Reply {
+    if ev.kind is HttpEventKind.Error {
+        return match ev.meta {
+            "network_error" | "no_curl" => T3Reply.Unreachable
+            "not_sent" => T3Reply.NotSent
+            "timeout" => T3Reply.Unknown { msg: "T3 Code didn't answer in time" }
+            _ => T3Reply.Unknown { msg: "T3 Code request failed" }
+        }
+    }
+    if ev.status == 401 { return T3Reply.Unauthorized }
+    if ev.status == 404 && id > 0 { return T3Reply.SessionLost }
+    let raw = host_bytes_to_str(ev.body.view_of(), ev.body.len(), false)
+    if ev.status < 200 || ev.status > 299 {
+        if ev.status >= 500 || ev.status < 400 { return T3Reply.Unknown { msg: "T3 Code answered with HTTP ${ev.status}" } }
+        let desc = if json_parse(raw) is .Some(v) { json_str(v, "error_description") } else { "" }
+        return T3Reply.Failure { code: "http_${ev.status}", msg: if desc.len() > 0 { desc } else { "T3 Code refused the request (HTTP ${ev.status})" } }
+    }
+    if (ev.rflags & HTTP_RFLAG_TRUNCATED) != 0 { return T3Reply.Unknown { msg: "T3 Code's answer was too large" } }
+    let is_sse = std.text.starts_with(std.text.lower(http_meta_get(ev.meta, "content-type")), "text/event-stream")
+    let body = if is_sse { t3_sse_message(raw, id) } else { raw }
+    let root = json_parse(body) ?? return T3Reply.Unknown { msg: "T3 Code sent an answer Switchblade can't read" }
+    if id == 0 { return T3Reply.Data { value: root } }
+    if json_u64(root, "id", 0) != id { return T3Reply.Unknown { msg: "T3 Code answered a different request" } }
+    if json_get(root, "error") is .Some(err) {
+        return T3Reply.Failure { code: "rpc_error", msg: json_str(err, "message") }
+    }
+    match json_get(root, "result") {
+        .Some(result) => if json_has(result, "protocolVersion") { T3Reply.Data { value: result } } else { t3_tool_result(result) }
+        .None => T3Reply.Unknown { msg: "T3 Code sent an answer Switchblade can't read" }
+    }
+}
+
+/// True for the tools that are safe to repeat after a lost session. Launch, send and organize never are.
+priv fn t3_tool_is_idempotent(tool: str) -> bool {
+    match tool {
+        "orchestrator_capabilities" | "t3_thread_wait" | "t3_thread_read" | "t3_thread_list" | "t3_thread_interrupt" => true
+        _ => false
+    }
+}
+
+/// An id T3 Code may return: printable, without spaces, quotes, tabs or backslashes.
+priv fn t3_id_ok(id: str) -> bool {
+    if id.len() == 0 || id.len() > 512 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == ':' || b == '%' || b == '-' || b == '_' || b == '.' || b == '~') { return false }
+    }
+    true
+}
+
+priv const T3_LINK_PREFIX: str = "https://app.t3.codes/threads/"
+
+/// The thread link, only when it is exactly the hosted thread page with a plain path.
+priv fn t3_link_ok(link: str) -> bool {
+    if !link.starts_with(T3_LINK_PREFIX) || link.len() <= T3_LINK_PREFIX.len() || link.len() > 2048 { return false }
+    let tail = link[T3_LINK_PREFIX.len()..link.len()]
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '/' || b == '%' || b == '-' || b == '_' || b == '.' || b == '~' || b == ':') { return false }
+    }
+    // Browsers read an encoded dot or slash like a plain one.
+    let low = std.text.ascii_lower_str(link)
+    !tail.contains("..") && !tail.contains("//") && !low.contains("%2e") && !low.contains("%2f") && !low.contains("%5c")
+}

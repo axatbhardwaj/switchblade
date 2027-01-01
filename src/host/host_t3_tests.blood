@@ -1,0 +1,545 @@
+/// T3 Code in the launcher: ownership, privacy gates, stops, handoff and sign-in, driven through the real
+/// key handlers with simulated HTTP, clipboard, browser and sign-in listener. Synthetic data only.
+namespace switchblade
+
+priv const T3T_SECRET_SELECTION: str = "SENTINEL-HIGHLIGHTED-TEXT"
+priv const T3T_CLIP: str = "Clipboard text to explain"
+
+priv struct T3OAuthSimState { callback: T3Callback = T3Callback.Pending, starts: u64 = 0, cancels: u64 = 0 }
+
+/// Test double for the sign-in listener.
+pub shareable service T3OAuthSimControl {
+    fn note_start()
+    fn note_cancel()
+    fn set_callback(cb: T3Callback)
+    fn callback() -> T3Callback
+    fn counts() -> (u64, u64)
+}
+
+pub layer T3OAuthSimStore(): T3OAuthSimControl {
+    let state: std.sync.Shared<std.sync.Mutex<T3OAuthSimState>> = std.sync.Shared.new_mutex<T3OAuthSimState>(T3OAuthSimState {})
+    fn note_start() { std.sync.Shared.with_mutex<T3OAuthSimState, ()>(state, { mut st: T3OAuthSimState => st.starts = st.starts + 1 }) }
+    fn note_cancel() { std.sync.Shared.with_mutex<T3OAuthSimState, ()>(state, { mut st: T3OAuthSimState => st.cancels = st.cancels + 1 }) }
+    fn set_callback(cb: T3Callback) { std.sync.Shared.with_mutex<T3OAuthSimState, ()>(state, { mut st: T3OAuthSimState => st.callback = cb.clone() }) }
+    fn callback() -> T3Callback {
+        let out = T3Callback.Pending
+        std.sync.Shared.with_mutex<T3OAuthSimState, ()>(state, { mut st: T3OAuthSimState => out = st.callback.clone() })
+        out
+    }
+    fn counts() -> (u64, u64) {
+        let out: (u64, u64) = (0, 0)
+        std.sync.Shared.with_mutex<T3OAuthSimState, ()>(state, { mut st: T3OAuthSimState => out = (st.starts, st.cancels) })
+        out
+    }
+}
+
+pub layer T3OAuth.Sim: T3OAuth needs { T3OAuthSimControl } {
+    fn start(host: HostHandle, timeout_ms: u64) -> Option<T3OAuthFlow> { let _ = host; let _ = timeout_ms; T3OAuthSimControl.note_start(); .Some(t3t_flow()) }
+    fn poll(host: HostHandle) -> T3Callback { let _ = host; T3OAuthSimControl.callback() }
+    fn cancel(host: HostHandle) { let _ = host; T3OAuthSimControl.note_cancel() }
+}
+
+/// A live Linux launcher connected to T3 Code.
+priv fn t3t_launcher(mode: ViewMode) -> LauncherState needs { std.sys.Clock } {
+    let st = test_launcher(mode, false)
+    st.home = "/synthetic"
+    st.platform = Platform.Linux
+    st.visible = true
+    st.overrides.t3_enabled = true
+    st.live.http.t3 = t3t_ready()
+    st.live.t3.home = st.home.clone()
+    st.live.http.t3.last_ok_ns = std.sys.Clock.now()
+    st.live.http.t3.grant.expires_at_s = 4_000_000_000
+    app_t3_set_anchor(mut st, std.sys.Clock.now())
+    app_ai_claim_chat(mut st)
+    st
+}
+
+priv fn t3t_bodies() -> Vec<str> needs { HttpSimControl } {
+    let out: Vec<str> = []
+    for r in HttpSimControl.requests() { if r.url.starts_with(T3_ORIGIN) { out.push(r.body.clone()) } }
+    out
+}
+
+/// Answer the newest request that called `tool`, then let the launcher process it.
+priv fn t3t_reply(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, tool: str, payload: str) needs { AppServices, HttpSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reqs = HttpSimControl.requests()
+    let i = reqs.len()
+    while i > 0 {
+        i = i - 1
+        if !reqs[i].body.contains("\"name\":\"$tool\"") { continue }
+        let id = match json_parse(reqs[i].body) { .Some(v) => json_u64(v, "id", 0), .None => 0 }
+        let ev = t3t_result(id, payload)
+        ev.req_id = reqs[i].req_id
+        HttpSimControl.push_event(ev, false)
+        app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+        app_t3_tick(mut st, host, std.sys.Clock.now())
+        return ()
+    }
+    assert false
+}
+
+test "highlighted text never reaches T3 Code, by Tab, Return, fallback, retry or a backend switch" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            for route in ["tab", "return", "fallback", "retry", "switch"] {
+                HttpSimControl.reset()
+                let st = t3t_launcher(ViewMode.Root)
+                if route == "switch" {
+                    st.overrides.t3_enabled = false
+                    st.chat = ChatState.new(1)
+                }
+                let picked = ContextAttachment { status: AxStatus.Ready, app_name: "Example", selected_text: T3T_SECRET_SELECTION, attached: true }
+                st.chat.ctx = picked.clone()
+                st.input.context_sel = T3T_SECRET_SELECTION
+                st.overrides.t3_enabled = true
+                st.query = "? Why?"
+                st.input.query_cursor = st.query.len()
+                st.input.query_anchor = st.query.len()
+                match route {
+                    "return" => app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+                    "fallback" => {
+                        st.rows = fallback_rows([], builtin_commands_for(Platform.Linux), ["cmd:chat"], "Why?")
+                        assert st.rows.len() == 1
+                        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.RunCommand, now)
+                    }
+                    _ => app_handle_key(mut st, mut vs, host, KEY_TAB, 0, now)
+                }
+                assert st.mode is ViewMode.Chat && st.chat.backend == AiBackend.T3Code && st.chat.turns.len() == 1
+                if route == "retry" {
+                    st.chat.phase = ChatPhase.Failed
+                    st.chat.turns[0].sent_prompt = ContextAttachment.build_prompt(picked, "Why?")
+                    st.chat.turns[0].context_label = ContextAttachment.chip_label(picked)
+                    st.live.http.t3.ops = []
+                    app_chat_retry(mut st, host, now)
+                }
+                let bodies = t3t_bodies()
+                assert bodies.any(|b: str| -> bool { b.contains("t3_thread_launch") && b.contains("Why?") })
+                assert !bodies.any(|b: str| -> bool { b.contains(T3T_SECRET_SELECTION) })
+                assert !st.chat.ctx.attached && !chat_has_context_bar(st.chat)
+                // A later capture doesn't sneak in either.
+                app_apply_context_ready(mut st, mut vs, host, "2\t1\tExample\tid\tw\t\t${T3T_SECRET_SELECTION.len()}\t1\n$T3T_SECRET_SELECTION", now)
+                assert !st.chat.ctx.attached
+            }
+        }
+    }
+}
+
+test "the last gate before sending drops highlighted text on its own" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let st = t3t_launcher(ViewMode.Chat)
+            st.chat.ctx = ContextAttachment { status: AxStatus.Ready, app_name: "Example", selected_text: T3T_SECRET_SELECTION, attached: true }
+            app_chat_submit(mut st, HostHandle { raw: 0 }, "Why?", std.sys.Clock.now())
+            let bodies = t3t_bodies()
+            assert bodies.any(|b: str| -> bool { b.contains("t3_thread_launch") }) && !bodies.any(|b: str| -> bool { b.contains(T3T_SECRET_SELECTION) })
+        }
+    }
+}
+
+test "text the user attaches on purpose shows a chip and is sent" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            st.chat.ctx = ContextAttachment.from_clipboard_text(T3T_CLIP)
+            assert ContextAttachment.chip_label(st.chat.ctx).starts_with("Clipboard") && chat_chip_is_dismissible(st.chat)
+            app_chat_submit(mut st, host, "Explain", now)
+            assert t3t_bodies().any(|b: str| -> bool { b.contains(T3T_CLIP) })
+            let copied = t3t_launcher(ViewMode.Chat)
+            let _ = host_write_clipboard_as(host, T3T_CLIP, ClipboardWriteKind.Standard)
+            app_chat_copy_or_attach(mut copied, host, now)
+            assert copied.chat.ctx.attached && copied.chat.ctx.from_clipboard && chat_has_context_bar(copied.chat)
+            // Ask AI About This Clip keeps the clip across the fresh conversation it opens.
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, T3T_CLIP, now_epoch_s())
+            app_clip_ask_ai(mut st, mut vs, host, 0, now)
+            assert st.chat.backend == AiBackend.T3Code && st.chat.ctx.attached && st.chat.ctx.from_clipboard && st.live.http.t3.detached.len() == 1
+        }
+    }
+}
+
+test "attachments are refused before the Root draft is lost" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            for route in ["tab", "return", "fallback"] {
+                let st = t3t_launcher(ViewMode.Root)
+                st.chat.attachments = [ChatAttachment { name: "shot.png" }]
+                st.query = "? Why?"
+                match route {
+                    "return" => app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+                    "fallback" => {
+                        st.rows = fallback_rows([], builtin_commands_for(Platform.Linux), ["cmd:chat"], "Why?")
+                        app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.RunCommand, now)
+                    }
+                    _ => app_handle_key(mut st, mut vs, host, KEY_TAB, 0, now)
+                }
+                assert st.mode is ViewMode.Root && st.query == "? Why?" && st.overlay.toast == "Attachments aren't supported on T3 Code yet"
+            }
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            st.chat.attachments = [ChatAttachment { name: "shot.png" }]
+            st.query = "More?"
+            app_chat_submit(mut st, host, "More?", now)
+            assert st.query == "More?" && st.chat.turns.len() == 1
+            assert st.overlay.toast == "Attachments aren't supported on T3 Code yet — press Ctrl+J to continue in T3 Code"
+        }
+    }
+}
+
+test "Esc shows Stopping until the server confirms, and one follow-up waits for it" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, now)
+            assert st.chat.stopping && ChatState.is_live(st.chat) && st.overlay.toast != "Stopped" && chat_status_pill_label(st.chat) == "Stopping…"
+            app_chat_submit(mut st, host, "And then?", now)
+            assert st.chat.held_prompt == "And then?" && st.chat.turns.len() == 1
+            app_chat_submit(mut st, host, "Third", now)
+            assert st.chat.held_prompt == "And then?" && st.query == "Third" && st.overlay.toast == "One follow-up is already waiting"
+            assert !t3t_bodies().any(|b: str| -> bool { b.contains("t3_thread_send") })
+            t3t_reply(mut st, mut vs, host, "t3_thread_interrupt", "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupt_requested\"}")
+            assert st.chat.stopping
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-1", "interrupted"))
+            assert !st.chat.stopping && st.chat.held_prompt == "" && st.chat.turns.len() == 2
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("t3_thread_send") && b.contains("And then?") && b.contains("\"mode\":\"queue\"") })
+            // Approval after stop and follow-up still shows, because the new run's answer cleared the old guard.
+            t3t_reply(mut st, mut vs, host, "t3_thread_send", "{\"threadId\":\"thread-a\",\"runId\":\"run-2\",\"delivery\":\"started\"}")
+            assert !st.chat.await_fresh_turn && ChatState.is_live(st.chat)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", "{\"threadId\":\"thread-a\",\"runId\":\"run-2\",\"status\":\"running\",\"timedOut\":true}")
+            t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-2\",\"status\":\"waiting\"}]}")
+            assert ChatState.needs_permission(st.chat)
+            // Nothing in Switchblade can approve it.
+            assert !build_chat_actions(st.chat).any(|a: RowAction| -> bool { a.kind is RowActionKind.OcApprovePermission || a.kind is RowActionKind.OcDenyPermission || a.kind is RowActionKind.ChatAttachScreenRegion })
+            app_exec_chat_action(mut st, host, RowActionKind.OcApprovePermission, now)
+            assert ChatState.needs_permission(st.chat)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-2", "interrupted"))
+            assert !ChatState.needs_permission(st.chat) && !ChatState.is_live(st.chat)
+        }
+    }
+}
+
+test "an uncertain stop moves the waiting follow-up to a new thread and says so" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            for held in [false, true] {
+                HttpSimControl.reset()
+                let st = t3t_launcher(ViewMode.Chat)
+                let sid = ChatState.session_id(st.chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                app_chat_stop(mut st, host, now)
+                if held { app_chat_submit(mut st, host, "And then?", now) }
+                t3t_reply(mut st, mut vs, host, "t3_thread_interrupt", "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"run_not_found\",\"message\":\"\"}")
+                if held {
+                    assert ChatState.session_id(st.chat) != sid && st.chat.turns.len() == 1 && st.chat.turns[0].user_prompt == "And then?"
+                    assert st.overlay.toast == "Previous run status is uncertain — check T3 Code"
+                    assert st.live.http.t3.rows[0].kind == T3RowKind.Uncertain && st.live.http.t3.rows.len() == 2
+                } else {
+                    assert ChatState.session_id(st.chat) == sid && st.chat.error_msg == "Previous run may still be running in T3 — press Ctrl+J to inspect"
+                    // Leaving it on purpose forgets it without an interrupt.
+                    let before = t3t_bodies().len()
+                    app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+                    assert t3t_bodies().len() == before && st.live.http.t3.rows.len() == 0
+                }
+            }
+        }
+    }
+}
+
+test "leaving a live conversation any way detaches it, and the new one is untouched" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            for route in ["new", "clip", "adopt", "continue"] {
+                HttpSimControl.reset()
+                let st = t3t_launcher(ViewMode.Chat)
+                let sid = ChatState.session_id(st.chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                match route {
+                    "new" => app_chat_new_thread(mut st, host, now)
+                    "clip" => {
+                        ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, T3T_CLIP, now_epoch_s())
+                        app_clip_ask_ai(mut st, mut vs, host, 0, now)
+                    }
+                    "adopt" => app_adopt_oc_session(mut st, mut vs, host, "ses_example_1", "Example", "", OcStatus.Idle.code(), now)
+                    _ => {
+                        app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now)
+                        assert st.chat.backend == AiBackend.OpenCode && st.live.http.t3.ops.len() == 1
+                        app_ai_continue_in_chat(mut st, host, now)
+                    }
+                }
+                assert st.live.http.t3.ops.len() == 0 && st.live.http.t3.detached.len() == 1 && st.live.http.t3.detached[0].op.sid == sid
+                assert ChatState.session_id(st.chat) != sid
+                assert st.chat.backend == (if route == "adopt" || route == "continue" { AiBackend.OpenCode } else { AiBackend.T3Code })
+                let turns = st.chat.turns.len()
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                t3t_reply(mut st, mut vs, host, "t3_thread_interrupt", "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}")
+                t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"recentRuns\":[{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"interrupted\"}]}")
+                t3t_reply(mut st, mut vs, host, "t3_thread_organize", "{\"threadId\":\"thread-a\"}")
+                assert st.live.http.t3.detached.len() == 0 && st.live.http.t3.rows.len() == 0 && st.chat.turns.len() == turns && !st.chat.stopping
+            }
+        }
+    }
+}
+
+test "each backend's events reach only the conversation it owns" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            app_apply_opencode_ready(mut st, host, [OcEvent.TextEnded { msg_id: "m", ordinal: 0, text: "from OpenCode" }, OcEvent.Idle, OcEvent.ServerStatus { status: OcServerStatus { conn: OcConnState.OfflineMissing } }], now)
+            assert ChatState.is_live(st.chat) && !ChatState.has_assistant_text(st.chat) && st.chat.server.backend_name == "T3 Code"
+            // While an AI command result covers it, the T3 Code answer lands in the set-aside chat.
+            app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-1", "completed"))
+            t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"Because.\"}]}")
+            assert ChatState.last_assistant_text(st.chat) == "Fixed."
+            app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+            assert st.chat.backend == AiBackend.T3Code && ChatState.last_assistant_text(st.chat) == "Because."
+        }
+    }
+}
+
+test "Open in T3 Code releases the thread only when a browser or the clipboard took it" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            for phase in ["pending", "running", "answered", "uncertain"] {
+                HttpSimControl.reset()
+                let st = t3t_launcher(ViewMode.Chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                if phase == "pending" {
+                    app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
+                    assert st.visible && st.live.http.t3.ops.len() == 1 && st.overlay.toast == "No T3 Code thread to open yet"
+                    continue
+                }
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                if phase == "answered" {
+                    t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-1", "completed"))
+                    t3t_reply(mut st, mut vs, host, "t3_thread_read", "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"Because.\"}]}")
+                }
+                if phase == "uncertain" { t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-7", "running")) }
+                // Neither works: keep the thread and say so.
+                ClipboardSimControl.set_reject_writes(true)
+                provide { ShellFailTest } { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) }
+                assert st.visible && st.live.http.t3.ops.len() == 1 && st.live.http.t3.rows.len() == 1 && st.overlay.toast.starts_with("Couldn't open T3 Code")
+                ClipboardSimControl.set_reject_writes(false)
+                if phase == "answered" {
+                    provide { ShellFailTest } { app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now) }
+                    assert st.visible && ClipboardSimControl.read_text() == T3T_LINK && st.overlay.toast.contains("Copied")
+                    assert t3t_bodies().any(|b: str| -> bool { b.contains("\"action\":\"unsettle\"") })
+                } else {
+                    app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
+                    assert !st.visible
+                }
+                assert st.live.http.t3.ops.len() == 0 && st.live.http.t3.rows.len() == 0 && st.chat.turns.len() == 0
+                assert !t3t_bodies().any(|b: str| -> bool { b.contains("t3_thread_interrupt") || b.contains("\"settle\"") })
+            }
+        }
+    }
+}
+
+test "picking a model saves it for the next T3 Code thread and leaves the OpenCode model alone" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            st.overrides.ai_model = "example/open-model"
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            app_handle_key(mut st, mut vs, host, 'm', MOD_CMD, now)
+            assert st.chat.picker.open && st.chat.picker.items.len() > 8
+            app_chat_picker_set_query(mut st, "codex high")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            assert st.overrides.t3_model == "codex/example-codex#high" && st.overrides.ai_model == "example/open-model"
+            assert st.overlay.toast.contains("next new thread") && ChatState.active_model(st.chat) == "claudeAgent/claude-haiku-5-5#low"
+            app_chat_new_thread(mut st, host, now)
+            assert ChatState.active_model(st.chat) == "codex/example-codex#high"
+            app_chat_submit(mut st, host, "Next?", now)
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("Next?") && b.contains("\"instanceId\":\"codex\"") && b.contains("\"reasoningEffort\":\"high\"") })
+        }
+    }
+}
+
+test "the picker draws its selection above the opaque popover" {
+    provide { std.sys.Host, AppTest } {
+        let st = t3t_launcher(ViewMode.Chat)
+        app_chat_picker_open(mut st)
+        let vs = LauncherViewState.new()
+        chat_emit_model_picker(mut vs, st.chat, vt_full())
+        let box_at: Option<u64> = .None
+        let row_at: Option<u64> = .None
+        for i in 0..vs.buffers.quads.len() {
+            let q = vs.buffers.quads[i]
+            if vt_rect(q.rect) == chat_picker_rect(OC_MODEL_PICKER_ROWS) { box_at = .Some(i) }
+            if vt_rect(q.rect) == chat_picker_row_rect(0) && q.flags == LAYER_OV { row_at = .Some(i) }
+        }
+        assert box_at is .Some(b) && row_at is .Some(r) && r > b
+        // The mark on the saved choice sits on the overlay too.
+        assert vs.icons.len() == 1 && (vs.icons[0].kind.to_u32() & 128) != 0
+    }
+}
+
+test "connect signs in once through the browser and disconnect hands Ask AI back to OpenCode" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_connect")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = resolve_store_home("/synthetic", tmp)
+            st.platform = Platform.Linux
+            st.visible = true
+            app_t3_init(mut st, host, std.sys.Clock.now())
+            assert st.chat.backend == AiBackend.OpenCode && st.live.http.t3.conn == T3Conn.Disconnected
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            let reg = HttpSimControl.requests()
+            assert reg.len() == 1 && reg[0].url == "http://127.0.0.1:3773/oauth/mcp/register" && reg[0].flags == T3_HTTP_FLAGS
+            HttpSimControl.push_event(sim_http_resp(reg[0].req_id, 201, "{\"client_id\":\"client-new\"}", 0), false)
+            app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.overlay.toast == "Approve Switchblade in your browser" && !st.overrides.t3_enabled
+            T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "http://127.0.0.1:3773" })
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            let tok = HttpSimControl.requests()
+            HttpSimControl.push_event(sim_http_resp(tok[1].req_id, 200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-new\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", 0), false)
+            app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+            assert st.overrides.t3_enabled && load_override_store(st.home).t3_enabled && st.chat.backend == AiBackend.T3Code && st.overlay.toast == "Connected to T3 Code"
+            assert t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Text { text } && t3_grant_decode(text) is .Some(g) && g.access_token == "token-new"
+            let (starts, cancels) = T3OAuthSimControl.counts()
+            assert starts == 1 && cancels == 1
+            // A new process reads the same grant, once the old one is gone.
+            app_t3_shutdown(mut st, host)
+            let next = test_launcher(ViewMode.Root, false)
+            next.home = st.home.clone()
+            next.platform = Platform.Linux
+            next.overrides = load_override_store(st.home)
+            app_t3_init(mut next, host, std.sys.Clock.now())
+            assert next.live.http.t3.conn == T3Conn.Ready && next.chat.backend == AiBackend.T3Code
+            app_t3_shutdown(mut next, host)
+            // Offline disconnect: off at once, credential queued for a later revoke.
+            st.live.http.t3.conn = T3Conn.Offline
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            let all = HttpSimControl.requests()
+            let last = all[all.len() - 1]
+            assert last.url == "http://127.0.0.1:3773/oauth/mcp/revoke"
+            HttpSimControl.push_event(sim_http_err(last.req_id, "network_error"), false)
+            app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+            assert !st.overrides.t3_enabled && !load_override_store(st.home).t3_enabled && st.chat.backend == AiBackend.OpenCode && st.overlay.toast.starts_with("Disconnected locally")
+            assert t3_read_file(st.home, T3_GRANT_FILE) is ConfigRead.Missing
+            assert t3_read_file(st.home, T3_REVOKE_FILE) is ConfigRead.Text { text } && t3_revokes_decode(text) is .Some(q) && q.len() == 1
+        }
+    }
+}
+
+test "after a restart a blank chat can open or dismiss a run it lost track of" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let keys: Vec<u32> = ['j', 'n']
+            for key in keys {
+                let st = t3t_launcher(ViewMode.Chat)
+                st.live.http.t3.rows = [T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Uncertain, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: T3T_LINK, created_s: 1 }]
+                app_ai_sync_server(mut st)
+                t3w_frame(mut st, mut vs, 0)
+                assert chat_t3_empty_state(st.chat.server, "↵").hint_label == "Inspect"
+                app_handle_key(mut st, mut vs, host, key, MOD_CMD, now)
+                assert st.live.http.t3.rows.len() == 0 && st.visible == (key == 'n') && t3t_bodies().len() == 0
+            }
+            // Going idle isn't a dismissal.
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-7", "running"))
+            st.visible = false
+            app_chat_check_idle_reset(mut st, host, st.chat.last_activity_ns + CHAT_IDLE_RESET_NS + 1)
+            assert st.chat.turns.len() == 0 && st.live.http.t3.rows.len() == 1 && st.live.http.t3.rows[0].kind == T3RowKind.Uncertain
+        }
+    }
+}
+
+test "an expired sign-in fails the question and Return reconnects" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = t3t_launcher(ViewMode.Chat)
+            st.live.http.t3.grant.expires_at_s = 1
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            assert st.live.http.t3.conn == T3Conn.AuthRequired && st.overrides.t3_enabled && st.chat.server.conn == OcConnState.AuthRequired
+            app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+            assert st.chat.phase == ChatPhase.Failed && st.chat.error_msg.contains("reconnect") && t3t_bodies().len() == 0
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            assert st.live.t3.request == T3Request.Connect && st.chat.turns.len() == 1
+        }
+    }
+}
+
+test "a damaged thread list blocks new questions instead of being overwritten" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let st = t3t_launcher(ViewMode.Chat)
+            st.live.http.t3.ledger_blocked = true
+            app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+            assert t3t_bodies().len() == 0 && st.chat.phase == ChatPhase.Failed && st.chat.error_msg.contains("t3_threads.tsv")
+            // An unwritable one stops the launch too.
+            let bad = t3t_launcher(ViewMode.Chat)
+            bad.live.t3.home = STORE_DIR_PREFIX
+            app_chat_submit(mut bad, host, "Why?", std.sys.Clock.now())
+            app_t3_tick(mut bad, host, std.sys.Clock.now())
+            assert t3t_bodies().len() == 0 && bad.chat.phase == ChatPhase.Failed && bad.live.http.t3.rows.len() == 0
+        }
+    }
+}
+
+test "with T3 Code off, Ask AI still talks only to OpenCode" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 1 }
+            let st = test_launcher(ViewMode.Chat, false)
+            st.platform = Platform.Linux
+            app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+            assert st.chat.backend == AiBackend.OpenCode && ChatState.session_id(st.chat) == "ses_switchblade_quick_1"
+            assert HttpSimControl.requests().len() > 0 && t3t_bodies().len() == 0
+            // The setting does nothing off Linux.
+            st.overrides.t3_enabled = true
+            st.platform = Platform.MacOS
+            assert app_ai_new_backend(st) == AiBackend.OpenCode
+        }
+    }
+}

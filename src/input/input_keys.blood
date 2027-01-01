@@ -77,6 +77,7 @@ priv fn app_handle_tab(mut st: LauncherState, mut vs: LauncherViewState, host: H
             RootTabTarget.DevInspect => app_dev_inspect_toggle(mut st, mut vs, now_epoch_s())
             RootTabTarget.AskStage => app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
             RootTabTarget.AskSubmit => {
+                if !app_ai_accepts_ask(mut st, now_ns) { return () }
                 let prompt: str = chat_strip_ask_prefix(st.query)
                 app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
                 app_chat_submit(mut st, host, prompt, now_ns)
@@ -156,8 +157,8 @@ priv fn app_refresh_processes(mut st: LauncherState, mut vs: LauncherViewState, 
 priv fn app_reset_adopted_chat(mut st: LauncherState) {
     let gen = st.chat.gen
     let ctx = st.chat.ctx.clone()
-    st.chat = ChatState.new(gen)
-    st.chat.ctx = ctx
+    app_chat_start_over(mut st, gen)
+    if st.chat.backend is AiBackend.OpenCode { st.chat.ctx = ctx }
     st.dirty = true
 }
 
@@ -291,7 +292,7 @@ priv fn app_try_cmd_chord(mut st: LauncherState, mut vs: LauncherViewState, host
     } else if m.only_cmd() && key == 'm' && st.mode is ViewMode.Chat && st.chat.result_title.len() == 0 {
         app_chat_picker_open(mut st)
     } else if !m.shift && key == 'n' && st.mode is ViewMode.Chat {
-        app_chat_new_thread(mut st, host, now_ns)
+        app_t3_new_thread(mut st, host, now_ns)
     } else if m.only_cmd() && st.mode is ViewMode.Root && (key == ']' || key == '[' || ((key == KEY_RIGHT || key == KEY_LEFT) && st.query.len() == 0)) {
         st.panel.glass = GlassSlots.step(st.panel.glass_slots, st.panel.glass, key == ']' || key == KEY_RIGHT)
         host_sync_glass(host, st.panel.glass, st.panel.glass_slots)
@@ -373,9 +374,10 @@ priv fn app_handle_escape(mut st: LauncherState, mut vs: LauncherViewState, host
         ()
     } else if app_quicklook_close(mut st, host) {
         ()
-    } else if st.mode is ViewMode.Chat && ChatState.is_live(st.chat) {
+    } else if st.mode is ViewMode.Chat && ChatState.is_live(st.chat) && !st.chat.stopping {
         app_chat_stop(mut st, host, now_ns)
-        app_set_toast(mut st, "Stopped", now_ns)
+        // T3 Code says when its run has really stopped.
+        if !st.chat.stopping { app_set_toast(mut st, "Stopped", now_ns) }
     } else if st.mode is ViewMode.Root && st.overlay.dev_inspect.open {
         DevInspectState.close(mut st.overlay.dev_inspect)
         vs.hover_row = .None
@@ -483,6 +485,8 @@ priv fn app_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: H
         }
     }
     if !st.overlay.actions.open && !(m.only_cmd() && key == 'q') && !mac_close && app_quicklinks_editor_key(mut st, mut vs, host, key, m, now_ns) { return () }
+    // Holding New Thread or Open in T3 Code does it once. The next one could cost a draft or another chat.
+    if is_repeat && m.only_cmd() && (key == 'n' || key == 'j') && st.mode is ViewMode.Chat && st.chat.backend is AiBackend.T3Code { return () }
     if app_try_global_chord(mut st, mut vs, host, key, m, now_ns) {
         return ()
     }
@@ -531,6 +535,9 @@ priv fn app_handle_key(mut st: LauncherState, mut vs: LauncherViewState, host: H
         ()
     } else if key == KEY_ESCAPE {
         app_handle_escape(mut st, mut vs, host, now_ns)
+    } else if is_repeat && key == KEY_RETURN && st.mode is ViewMode.Chat && st.chat.backend is AiBackend.T3Code {
+        // A held Return is one press, never the second one that repeats a question.
+        ()
     } else if key == KEY_BACKSPACE && !(m.cmd && st.mode is ViewMode.Timers && st.query.len() == 0 && !is_repeat) {
         app_handle_backspace(mut st, mut vs, host, m, is_repeat, now_ns)
     } else {

@@ -1,0 +1,233 @@
+/// T3 Code goes on and off by many routes: a command, another launcher, the settings file, a folder that went
+/// away. Every chat, open or set aside, has to end up somewhere it can go on from. Synthetic data only.
+namespace switchblade
+
+priv const T3S_ROUTES: Vec<str> = ["connect", "disconnect", "unusable folder", "taken over on", "taken over off", "taken over without settings", "taken over unreadable", "folder replaced", "disconnect without a sign-in"]
+priv const T3S_CHATS: Vec<str> = ["blank", "draft", "failed", "refused follow-up", "answered", "OpenCode"]
+
+/// Put `kind` of a chat into `st`, as it would be with T3 Code on.
+priv fn t3s_chat(mut st: LauncherState, kind: str, now: u64) {
+    if kind == "blank" || kind == "draft" {
+        // A model was already picked for the first question.
+        st.chat.model = .Some("acme/alpha")
+        return ()
+    }
+    let _ = ChatState.begin_turn(mut st.chat, "Why?", now)
+    st.chat.phase = ChatPhase.Failed
+    if kind == "OpenCode" {
+        st.chat.backend = AiBackend.OpenCode
+        st.chat.run_sid = ""
+        return ()
+    }
+    let sid = ChatState.session_id(st.chat)
+    t3_note_refused(mut st.live.http.t3, sid)
+    if kind == "failed" { return () }
+    st.chat.session_created = true
+    let i = t3_op_index(st.live.http.t3, sid) ?? return ()
+    st.live.http.t3.ops[i].runs = 1
+    st.live.http.t3.ops[i].acked = true
+    st.live.http.t3.ops[i].thread_id = "thread-a"
+    st.live.http.t3.ops[i].run_id = "run-1"
+    if kind == "answered" {
+        st.live.http.t3.ops[i].fate = T3Fate.Answered
+        st.chat.phase = ChatPhase.Complete
+    }
+}
+
+/// Every Ask AI row on screen names whoever will answer.
+priv fn t3s_check_labels(st: LauncherState, mut bad: Vec<str>) {
+    let named: u64 = 0
+    for r in st.rows {
+        if !(r.kind is DisplayRowKind.Command) || !(r.title == "Ask AI" || r.ask_prompt.len() > 0) { continue }
+        named = named + 1
+        if r.subtitle.contains("T3 Code") != (app_ai_next_backend(st) is AiBackend.T3Code) { bad.push("Root says \"${r.subtitle}\" for a chat on the other backend") }
+    }
+    if named == 0 { bad.push("Root doesn't offer Ask AI") }
+}
+
+priv fn t3s_story(tmp: str, route: str, kind: str, aside: bool) -> Vec<str> needs { AppServices, HttpSimControl, T3OAuthSimControl, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    HttpSimControl.reset()
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    let bad: Vec<str> = []
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let now = std.sys.Clock.now()
+    let home = resolve_store_home("/synthetic", tmp)
+    let _ = t3w_home(tmp)
+    assert t3_write_file(home, T3_LEDGER_FILE, "")
+    let starts_on = route != "connect"
+    if starts_on { t3w_settings_on(home) } else { assert t3_write_file(home, T3_GRANT_FILE, "") }
+    // For a takeover another launcher has the state first.
+    let taken = route.starts_with("taken over")
+    let first = test_launcher(ViewMode.Root, false)
+    first.platform = Platform.Linux
+    first.home = home.clone()
+    if taken { assert app_t3_claim(mut first, host, now) }
+    let dir = t3_config_dir(home)
+    if route == "unusable folder" {
+        std.sys.Fs.rename(dir, "$dir-moved")?
+        std.sys.Fs.symlink("$dir-moved", dir)?
+    }
+    // An earlier disconnect removed the sign-in, but couldn't save that T3 Code is off.
+    if route == "disconnect without a sign-in" { assert t3_write_file(home, T3_GRANT_FILE, "") }
+    let st = t3w_open(home, false)
+    st.catalog.cmds = builtin_commands_for(Platform.Linux)
+    OverrideStore.set_fallback_keys(mut st.overrides, ["cmd:chat"])
+    t3s_chat(mut st, if starts_on { kind } else if kind == "blank" || kind == "draft" { "blank" } else { "OpenCode" }, now)
+    if aside { app_ai_show_result(mut st, mut vs, host, ars_completed_result("Fix Grammar", "Fixed.", now), now) }
+    // Root is open with an answer to offer. Nothing rebuilds its list while the switch happens.
+    // Or Ask AI is open, and something is typed but not sent.
+    let typing = kind == "draft" && !aside
+    if typing {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        app_set_query_plain(mut st, "My draft")
+    } else if !aside {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+        app_set_query_plain(mut st, if kind == "failed" || kind == "OpenCode" { "how do magnets work" } else { "ask ai" })
+        app_refresh_results(mut st, mut vs, host)
+    }
+    let path = host_config_path(home, "overrides.tsv")
+    match route {
+        "connect" => app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, now)
+        "disconnect" | "unusable folder" | "disconnect without a sign-in" => app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, now)
+        "taken over off" => {
+            let off = load_override_store(home)
+            off.t3_enabled = false
+            assert save_t3_lines(home, off)
+        }
+        "taken over without settings" => std.sys.Fs.remove(path)?
+        "taken over unreadable" => {
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.make_dir_all(path)?
+        }
+        "folder replaced" => {
+            std.sys.Fs.rename(dir, "$dir-moved")?
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        _ => ()
+    }
+    app_t3_shutdown(mut first, host)
+    for i in 0..8u64 {
+        t3w_tick(mut st, 6_000 + i * 6_000)
+        if route == "connect" && i == 0 { t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}") }
+        if route == "connect" && i == 1 {
+            T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "" })
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-new"))
+        }
+        t3h_auth_reply(mut st, mut vs, host, "/revoke", 200, "")
+    }
+    let on = app_t3_on(st)
+    let want_on = route == "connect" || route == "taken over on" || route == "taken over unreadable" || route == "folder replaced"
+    if on != want_on { bad.push("T3 Code is ${if on { "on" } else { "off" }}") }
+    if typing {
+        if st.query != (if on { "My draft" } else { "" }) { bad.push("the composer has \"${st.query}\"") }
+        if st.live.t3.returned != (if on { "" } else { "My draft" }) { bad.push("the draft kept for T3 Code is \"${st.live.t3.returned}\"") }
+        st.live.t3.returned = ""
+        app_chat_clear_composer(mut st)
+    } else if !aside {
+        t3s_check_labels(st, mut bad)
+        app_set_query_plain(mut st, "")
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+    }
+    // The set-aside chat comes back when the result is dismissed.
+    if aside { app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed) }
+    app_ai_enter_chat(mut st)
+    let t3 = st.chat.backend is AiBackend.T3Code
+    if !on && t3 { bad.push("a chat stays on T3 Code while it is off") }
+    if st.chat.turns.len() == 0 && t3 != on { bad.push("a blank chat is on the wrong backend") }
+    if !on && st.live.http.t3.ops.len() > 0 { bad.push("a chat that is gone left an operation") }
+    if kind == "OpenCode" && (t3 || st.chat.turns.len() != 1) { bad.push("an OpenCode chat didn't stay as it was") }
+    // What the chat shows is what will answer.
+    let was_t3 = starts_on
+    if st.chat.turns.len() == 0 && was_t3 != on && ChatState.active_model(st.chat) != st.chat.configured_model { bad.push("the model badge shows the other backend's model") }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    app_set_query_plain(mut st, "ask ai")
+    app_refresh_results(mut st, mut vs, host)
+    t3s_check_labels(st, mut bad)
+    app_set_query_plain(mut st, "")
+    app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+    // Text that never went out is kept for T3 Code, once, and never goes to the other backend.
+    let unsent = starts_on && (kind == "failed" || kind == "refused follow-up")
+    if !on && unsent && st.live.t3.returned != "Why?" { bad.push("the unsent text is \"${st.live.t3.returned}\"") }
+    if !on && !unsent && st.live.t3.returned != "" { bad.push("text came back that did go out") }
+    if !on && st.chat.turns.any(|t: ChatTurn| -> bool { t.user_prompt.contains("Why?") }) && kind != "OpenCode" && starts_on { bad.push("the text went to the other backend") }
+    // Return always leads somewhere.
+    if on && t3 && st.chat.turns.len() > 0 {
+        let said = ""
+        for i in 0..3u64 {
+            app_clear_toast(mut st)
+            app_t3_retry(mut st, host, std.sys.Clock.now())
+            t3w_tick(mut st, 60_000 + i * 100)
+            said = "$said ${st.overlay.toast} ${st.chat.error_msg}"
+        }
+        let moved = t3h_asked("Why?") > 0 || st.live.http.t3.wires.len() > 0 || st.live.http.t3.conn is T3Conn.Authorizing
+        let told = said.contains("Restart Switchblade") || said.contains("already answered") || said.contains("overrides.tsv")
+        if !moved && !told { bad.push("Return leads nowhere: $said") }
+        if said.contains("is disconnecting") { bad.push("Return says it is disconnecting") }
+    }
+    app_t3_shutdown(mut st, host)
+    bad
+}
+
+test "Root names the next backend even when a chat ends while Root is open" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for q in ["ask ai", "how do magnets work"] {
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Root)
+                st.catalog.cmds = builtin_commands_for(Platform.Linux)
+                OverrideStore.set_fallback_keys(mut st.overrides, ["cmd:chat"])
+                // An OpenCode conversation from before T3 Code was connected.
+                st.chat = ChatState.new(1)
+                let _ = ChatState.begin_turn(mut st.chat, "Why?", now)
+                st.chat.session_created = true
+                st.chat.phase = ChatPhase.Complete
+                app_set_query_plain(mut st, q)
+                app_refresh_results(mut st, mut vs, host)
+                let bad: Vec<str> = []
+                t3s_check_labels(st, mut bad)
+                assert app_ai_next_backend(st) is AiBackend.OpenCode && bad.len() == 0
+                // It is let go after five minutes, and the next question goes to T3 Code.
+                app_chat_check_idle_reset(mut st, host, now + T3H_IDLE_NS)
+                app_t3_tick(mut st, host, now + T3H_IDLE_NS)
+                t3s_check_labels(st, mut bad)
+                assert app_ai_next_backend(st) is AiBackend.T3Code && bad.len() == 0
+            }
+        }
+    }
+}
+
+test "however T3 Code goes on or off, every chat can go on from where it is" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+            let broken: Vec<str> = []
+            for route in T3S_ROUTES { for kind in T3S_CHATS { for aside in [false, true] {
+                let tmp = std.os.temp_dir("/tmp", "sb_t3_switch")?
+                let tmp_cleanup = tmp.clone()
+                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                for b in t3s_story(tmp, route, kind, aside)? { broken.push("$route / $kind${if aside { " (aside)" } else { "" }}: $b") }
+            } } }
+            if broken.len() > 0 { let _ = std.os.eprint("${broken.len()} broken rules\n") ?? () }
+            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
+            assert broken.len() == 0
+        }
+    }
+}
+
+test "the launcher asks the client what became of a question, and reaches private files only through the held folder" {
+    provide { std.sys.Host } {
+        for f in std.sys.Fs.list("src/host")? {
+            let ours = f.name.starts_with("host_t3") || f.name == "host_ai.blood"
+            if !ours || !f.name.ends_with(".blood") || f.name.ends_with("_tests.blood") { continue }
+            for line in std.text.split(std.sys.Fs.read_text("src/host/${f.name}")?, "\n") {
+                assert !line.contains("T3Phase") && !line.contains(".ops") && !line.contains("t3_op_index")
+                if line.contains("t3_read_file(") || line.contains("t3_write_file(") { assert line.contains("st.live.t3.home") }
+                // One place switches T3 Code on or off.
+                if line.contains("overrides.t3_enabled = ") { assert f.name == "host_ai.blood" }
+            }
+        }
+    }
+}

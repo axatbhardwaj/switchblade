@@ -184,7 +184,7 @@ priv fn app_post_summon_refresh(mut st: LauncherState, mut vs: LauncherViewState
     app_poll_clipboard(mut st, host, mut clip_buf)
     if st.mode is ViewMode.Snippets { app_snippets_refresh_clip(mut st, host) }
     host_refresh_running_apps(mut st.catalog.cat)
-    app_oc_refresh_sessions(mut st, host, now_ns)
+    if !app_t3_on(st) || st.live.widgets_cfg.is_enabled(WidgetKind.OpenCode) { app_oc_refresh_sessions(mut st, host, now_ns) }
     app_prefetch_live_widgets(mut st, host)
     app_audio_reload(mut st)
     let selected_key = settings_hotkey_selection(st)

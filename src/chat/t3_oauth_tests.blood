@@ -1,0 +1,90 @@
+/// T3 Code sign-in documents, the stored grant, the revoke queue, the thread ledger and their private files.
+namespace switchblade
+
+priv const T3T_GRANT_ID: str = "0123456789abcdef0123456789abcdef"
+
+priv fn t3t_flow() -> T3OAuthFlow { T3OAuthFlow { port: 40123, state: "synthetic-state", challenge: "synthetic-challenge", verifier: "synthetic-verifier" } }
+
+priv fn t3t_grant() -> T3Grant {
+    T3Grant { grant_id: T3T_GRANT_ID, client_id: "synthetic-client", access_token: "synthetic-token", expires_at_s: 2_000_000_000, scope: T3_SCOPES }
+}
+
+priv fn t3t_token(fields: str) -> std.json.Value { json_parse("{$fields}") ?? std.json.Value.Null }
+
+test "sign-in requests bind PKCE, state and the local resource" {
+    let url = t3_authorize_url("synthetic-client", t3t_flow())
+    assert url.starts_with("http://127.0.0.1:3773/oauth/mcp/authorize?")
+    for part in ["resource=http%3A%2F%2F127.0.0.1%3A3773%2Fmcp", "code_challenge=synthetic-challenge", "code_challenge_method=S256", "state=synthetic-state", "redirect_uri=http%3A%2F%2F127.0.0.1%3A40123%2Fcallback", "scope=orchestration%3Aread%20orchestration%3Aoperate"] { assert url.contains(part) }
+    assert !url.contains("synthetic-verifier")
+    let body = t3_token_body("synthetic-client", t3t_flow(), "a&b=c")
+    for part in ["code=a%26b%3Dc", "code_verifier=synthetic-verifier", "resource=http%3A%2F%2F127.0.0.1%3A3773%2Fmcp", "grant_type=authorization_code"] { assert body.contains(part) }
+    assert t3_iss_ok("") && t3_iss_ok("http://127.0.0.1:3773") && !t3_iss_ok("http://127.0.0.1:3774") && !t3_iss_ok("https://127.0.0.1:3773") && !t3_iss_ok("http://127.0.0.1:3773/")
+}
+
+test "a token is accepted only as a bearer with both scopes and a real lifetime" {
+    let ok = "\"token_type\":\"Bearer\",\"access_token\":\"synthetic-token\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\""
+    assert t3_grant_from_token(t3t_token(ok), "synthetic-client", T3T_GRANT_ID, 1_000) is .Ok(g) && g.expires_at_s == 2_593_000 && g.grant_id == T3T_GRANT_ID && g.client_id == "synthetic-client"
+    for (from, to) in [("Bearer", "mac"), ("synthetic-token", "bad token"), ("2592000", "0"), ("2592000", "-5"), (" orchestration:operate", ""), ("orchestration:read ", "")] {
+        assert t3_grant_from_token(t3t_token(std.text.replace(ok, from, to)), "synthetic-client", T3T_GRANT_ID, 1_000) is .Err
+    }
+    assert t3_grant_from_token(t3t_token(ok), "synthetic-client", "", 1_000) is .Err
+}
+
+test "the grant, revoke queue and ledger survive a round trip and refuse damage" {
+    let g = t3t_grant()
+    assert t3_grant_decode(t3_grant_encode(g)) is .Some(back) && back.access_token == g.access_token && back.expires_at_s == g.expires_at_s && back.grant_id == g.grant_id
+    assert g.is_live(1_999_999_999) && !g.is_live(2_000_000_000)
+    assert t3_grant_decode(std.text.replace(t3_grant_encode(g), "3773", "4000")) is .None && t3_grant_decode("{}") is .None
+    let revokes = t3_revokes_decode(t3_revokes_encode([T3Revoke { client_id: "client-1", access_token: "token-1" }, T3Revoke { client_id: "client-2", access_token: "token-2" }], false)) ?? []
+    assert revokes.len() == 2 && revokes[1].access_token == "token-2"
+    let row = T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Active, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: "https://app.t3.codes/threads/example-env/example-thread", created_s: 42, runs: 3, sid: "ses_switchblade_t3_1" }
+    let raw = t3_ledger_encode([row.clone(), T3Row { grant_id: T3T_GRANT_ID, request_id: "sb-2", created_s: 43 }])
+    assert !raw.contains("ses_switchblade_t3_1")
+    assert t3_ledger_decode(raw) is .Some(rows) && rows.len() == 2 && rows[0].kind == T3RowKind.Active && rows[0].link == row.link && rows[0].sid == "" && rows[0].runs == 3 && rows[1].kind == T3RowKind.PendingLaunch && rows[1].created_s == 43
+    // A line without the run count is still good. Its thread just isn't known to be only ours.
+    assert t3_ledger_decode(std.text.replace(raw, "\t42\t3\n", "\t42\n")) is .Some(old) && old[0].runs == 0 && old[0].created_s == 42
+    assert t3_ledger_decode("") is .Some(none) && none.len() == 0
+    for (from, to) in [("active", "mystery"), ("thread-a", ""), ("app.t3.codes", "evil.example"), ("active\tsb-1\tthread-a", "uncertain\tsb-1\t"), ("\t42\t3\n", "\n"), ("\t42\t3\n", "\t42\tx\n"), (T3T_GRANT_ID, "short")] { assert t3_ledger_decode(std.text.replace(raw, from, to)) is .None }
+}
+
+test "every connection gets its own random 128-bit grant id" {
+    provide { std.sys.Host } {
+        provide { PluginEntropyLive } {
+            let a = t3_random_id()
+            let b = t3_random_id()
+            assert t3_grant_id_ok(a) && t3_grant_id_ok(b) && a != b
+        }
+    }
+}
+
+test "private files are 0600 in a 0700 folder and never read through a symlink" {
+    if !std.os.linux() { return () }
+    provide { std.sys.Host, std.os.Libc } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_files")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let home = resolve_store_home("/home/demo", tmp)
+            assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Missing
+            assert t3_prepare_dir(home) && t3_write_file(home, T3_GRANT_FILE, t3_grant_encode(t3t_grant()))
+            let path = t3_file_path(home, T3_GRANT_FILE)
+            assert (std.sys.Fs.lstat(path)?.mode & 0x1ff) == 384 && (std.sys.Fs.lstat(t3_config_dir(home))?.mode & 0x1ff) == 448
+            assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Text { text } && t3_grant_decode(text) is .Some
+            // A planted symlink is refused on read, and a write replaces it instead of following it.
+            let decoy = "$tmp/decoy"
+            std.sys.write_text(decoy, "untouched")?
+            std.sys.Fs.symlink(decoy, t3_file_path(home, T3_LEDGER_FILE))?
+            assert t3_read_file(home, T3_LEDGER_FILE) is ConfigRead.Failed
+            assert t3_write_file(home, T3_LEDGER_FILE, "x\n") && std.sys.Fs.read_text(decoy)? == "untouched"
+            assert std.sys.Fs.lstat(t3_file_path(home, T3_LEDGER_FILE))?.kind is std.sys.FileKind.File
+            assert t3_write_file(home, T3_GRANT_FILE, "") && t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Missing
+        }
+    }
+}
+
+test "a ledger time outside the calendar is damage, not a reason to prune" {
+    let row = T3Row { grant_id: T3T_GRANT_ID, request_id: "sb-1", created_s: 42 }
+    for bad in ["18446744073709551615", "9223372036854775807", "253402300801"] {
+        assert t3_ledger_decode(std.text.replace(t3_ledger_encode([row.clone()]), "\t42\t0\n", "\t$bad\t0\n")) is .None
+    }
+}

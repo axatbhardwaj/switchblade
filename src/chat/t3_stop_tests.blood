@@ -1,0 +1,516 @@
+/// Stopping and cleaning up T3 Code runs: only this conversation's confirmed run is ever interrupted, and
+/// whatever can't be proven stays uncertain. Synthetic wire replies only.
+namespace switchblade
+
+/// A stop from `Running`: returns the interrupt's wire.
+priv fn t3t_interrupting(mut s: T3NetState) -> u64 {
+    let _ = t3t_running(mut s)
+    let effs = t3t_stop(mut s, 1_000)
+    assert effs[0] is T3Effect.Cancel { .. }
+    let (wire, body) = t3t_call(effs, "t3_thread_interrupt")
+    assert body.contains("\"threadId\":\"thread-a\",\"runId\":\"run-1\"") && !body.contains("stop")
+    s.events = []
+    wire
+}
+
+/// The look at the thread's runs that comes before filing it away, answered with only our own.
+priv fn t3t_only_ours(mut s: T3NetState, effs: Vec<T3Effect>, ms: u64) -> Vec<T3Effect> {
+    let (wire, body) = t3t_call(effs, "t3_thread_read")
+    assert body.contains("\"runLimit\":50") && !body.contains("beforePosition")
+    t3t_answer(mut s, wire, "{\"recentRuns\":[{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"interrupted\"}]}", ms)
+}
+
+test "a stop is run-scoped, confirmed by the server, and drops late text" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let wait = t3t_running(mut s)
+    let (intr, _) = t3t_call(t3t_stop(mut s, 50), "t3_thread_interrupt")
+    assert t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 51).len() == 0
+    let (confirm, _) = t3t_call(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupt_requested\"}", 52), "t3_thread_wait")
+    assert !t3t_has_stopped(s)
+    let _ = t3t_answer(mut s, confirm, t3t_status("run-1", "interrupted"), 60)
+    assert t3t_has_stopped(s) && s.ops[0].phase == T3Phase.Idle
+    let _ = t3t_apply(mut s, mut chat, 60)
+    assert ChatState.last_assistant_text(chat) == ""
+}
+
+test "stopping while the answer is read interrupts nothing, drops the late text and can read it again" {
+    let s = t3t_ready()
+    let chat = t3t_chat()
+    let wait = t3t_running(mut s)
+    let (read, _) = t3t_call(t3t_answer(mut s, wait, t3t_status("run-1", "completed"), 40), "t3_thread_read")
+    assert t3t_sends(t3t_stop(mut s, 50)).len() == 0 && t3t_has_stopped(s) && t3_net_fate(s, T3T_SID) == .Some(T3Fate.Unread)
+    assert t3t_answer(mut s, read, "{\"items\":[{\"itemId\":\"item-1\",\"type\":\"assistant_message\",\"runId\":\"run-1\",\"position\":2,\"text\":\"late\"}]}", 51).len() == 0
+    let _ = t3t_apply(mut s, mut chat, 60)
+    assert ChatState.last_assistant_text(chat) == ""
+    let _ = t3t_call(t3_net_reread(mut s, T3T_SID, t3t_at(70)) ?? [], "t3_thread_read")
+}
+
+test "a run that already ended counts as stopped, even with a newer desktop run on the thread" {
+    for status in ["completed", "interrupted", "failed", "rolled_back"] {
+        let s = t3t_ready()
+        let intr = t3t_interrupting(mut s)
+        assert t3t_sends(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"$status\"}", 1_010)).len() == 0
+        assert t3t_has_stopped(s) && s.ops[0].phase == T3Phase.Idle
+    }
+    let s = t3t_ready()
+    let intr = t3t_interrupting(mut s)
+    let _ = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":null,\"status\":\"no_active_run\"}", 1_010)
+    assert t3t_has_stopped(s)
+}
+
+test "a stop T3 Code can't match to this run ends uncertain" {
+    for code in ["thread_not_interruptible", "run_not_found", "orchestration_error"] {
+        let s = t3t_ready()
+        let intr = t3t_interrupting(mut s)
+        assert t3t_sends(t3t_refuse(mut s, intr, code, 1_010)).len() == 0 && t3t_is_uncertain(s)
+    }
+    let s = t3t_ready()
+    let intr = t3t_interrupting(mut s)
+    assert t3t_sends(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-7\",\"status\":\"interrupt_requested\"}", 1_010)).len() == 0 && t3t_is_uncertain(s)
+}
+
+test "a question promoted into another run is let go, not followed or stopped" {
+    for moved in ["{\"threadId\":\"thread-a\",\"runId\":\"run-7\",\"status\":\"running\",\"timedOut\":true}", "{\"threadId\":\"thread-z\",\"runId\":\"run-1\",\"status\":\"completed\",\"timedOut\":false}"] {
+        let s = t3t_ready()
+        let wait = t3t_running(mut s)
+        assert t3t_sends(t3t_answer(mut s, wait, moved, 40)).len() == 0 && t3t_is_uncertain(s) && s.ops[0].run_id == "run-1"
+        assert t3t_sends(t3t_stop(mut s, 50)).len() == 0
+    }
+    // Promoted right before Esc: T3 Code cancels the original and runs the question elsewhere, so
+    // `cancelled` alone proves nothing. One wait tells the two apart, and the new run is left alone.
+    for (run, status) in [("run-1", "cancelled"), ("run-7", "running")] {
+        let s = t3t_ready()
+        let intr = t3t_interrupting(mut s)
+        let (check, body) = t3t_call(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"cancelled\"}", 1_010), "t3_thread_wait")
+        assert body.contains("\"runId\":\"run-1\"") && !t3t_has_stopped(s)
+        assert t3t_sends(t3t_answer(mut s, check, t3t_status(run, status), 1_020)).len() == 0
+        assert t3t_has_stopped(s) == (run == "run-1") && t3t_is_uncertain(s) == (run == "run-7")
+    }
+    // The interrupt was accepted, but the confirming wait follows the promoted run.
+    let late = t3t_ready()
+    let intr2 = t3t_interrupting(mut late)
+    let (confirm, _) = t3t_call(t3t_answer(mut late, intr2, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupt_requested\"}", 1_010), "t3_thread_wait")
+    assert t3t_sends(t3t_answer(mut late, confirm, t3t_status("run-7", "running"), 1_020)).len() == 0 && t3t_is_uncertain(late)
+}
+
+test "Esc before the launch answer stops the run that answer names" {
+    let s = t3t_ready()
+    let (launch, _) = t3t_call(t3t_ask(mut s, "Why?", 0), "t3_thread_launch")
+    assert t3t_stop(mut s, 10).len() == 0 && s.ops[0].phase == T3Phase.Stopping
+    assert t3t_call(t3t_answer(mut s, launch, T3T_ACK, 30), "t3_thread_interrupt").1.contains("\"runId\":\"run-1\"")
+}
+
+/// Lose a launch's answer during a stop and answer the lookup with `thread-a`; returns the run read's wire.
+priv fn t3t_lost_launch(mut s: T3NetState) -> u64 {
+    let (launch, _) = t3t_call(t3t_ask(mut s, "Why?", 0), "t3_thread_launch")
+    let _ = t3t_stop(mut s, 10)
+    let (list, body) = t3t_call(t3t_lose(mut s, launch, 20), "t3_thread_list")
+    assert body.contains("\"allProjects\":true") && body.contains("\"clientRequestId\":\"sb-nonce-1\"")
+    let (find, read) = t3t_call(t3t_answer(mut s, list, "{\"threads\":[{\"threadId\":\"thread-a\",\"link\":\"$T3T_LINK\"}]}", 30), "t3_thread_read")
+    assert read.contains("\"runLimit\":50") && read.contains("\"view\":\"messages\"") && read.contains("\"limit\":20")
+    find
+}
+
+test "a lost launch is matched by its first run only" {
+    let s = t3t_ready()
+    let find = t3t_lost_launch(mut s)
+    let (_, intr) = t3t_call(t3t_answer(mut s, find, "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"queued\"},{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"running\"}]}", 40), "t3_thread_interrupt")
+    assert intr.contains("\"runId\":\"run-1\"")
+    // The first run is over and the user started another: nothing to stop.
+    let done = t3t_ready()
+    let find2 = t3t_lost_launch(mut done)
+    assert t3t_sends(t3t_answer(mut done, find2, "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"running\"},{\"runId\":\"run-1\",\"ordinal\":1,\"status\":\"completed\"}]}", 40)).len() == 0 && t3t_has_stopped(done)
+    // The first run isn't in the list, so nothing proves which run is ours.
+    let gone = t3t_ready()
+    let find3 = t3t_lost_launch(mut gone)
+    assert t3t_sends(t3t_answer(mut gone, find3, "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"running\"}]}", 40)).len() == 0 && t3t_is_uncertain(gone)
+}
+
+test "a launch nobody can find backs off, gives up uncertain, and keeps its row" {
+    let s = t3t_ready()
+    let (launch, _) = t3t_call(t3t_ask(mut s, "Why?", 0), "t3_thread_launch")
+    let _ = t3t_stop(mut s, 10)
+    let (list, _) = t3t_call(t3t_lose(mut s, launch, 20), "t3_thread_list")
+    let at: u64 = 20
+    for step in [500u64, 1_500, 3_000] {
+        assert t3t_sends(t3t_answer(mut s, list, "{\"threads\":[]}", at)).len() == 0
+        assert t3t_sends(t3_net_tick(mut s, t3t_at(at + step - 10))).len() == 0
+        at = at + step
+        list = t3t_call(t3_net_tick(mut s, t3t_at(at)), "t3_thread_list").0
+    }
+    let _ = t3t_answer(mut s, list, "{\"threads\":[]}", at)
+    // The chat remembers the doubt, so Return can ask before repeating the question.
+    assert t3t_is_uncertain(s)
+    assert s.rows.len() == 1 && s.rows[0].kind == T3RowKind.PendingLaunch && s.rows[0].sid == ""
+}
+
+test "two minutes without an answer, or ten waiting for approval, stops the run" {
+    let s = t3t_ready()
+    let _ = t3t_running(mut s)
+    assert t3t_sends(t3_net_tick(mut s, t3t_at(119_000))).len() == 0
+    let _ = t3t_call(t3_net_tick(mut s, t3t_at(120_000)), "t3_thread_interrupt")
+    assert s.ops[0].note.contains("2 minutes")
+    let p = t3t_ready()
+    let wait = t3t_running(mut p)
+    let (scan, _) = t3t_call(t3t_answer(mut p, wait, T3T_SLICE, 5_000), "t3_thread_read")
+    let _ = t3t_answer(mut p, scan, "{\"thread\":{\"pendingRequestCount\":1},\"items\":[{\"type\":\"approval_request\",\"runId\":\"run-1\",\"status\":\"waiting\"}]}", 5_000)
+    assert t3t_sends(t3_net_tick(mut p, t3t_at(604_000))).len() == 0
+    let _ = t3t_call(t3_net_tick(mut p, t3t_at(605_000)), "t3_thread_interrupt")
+    assert p.ops[0].note.contains("10 minutes") && p.ops[0].pill == ""
+}
+
+test "a rejected sign-in keeps the ledger and asks to reconnect, also while stopping" {
+    for stopping in [false, true] {
+        let s = t3t_ready()
+        let chat = t3t_chat()
+        let wire = if stopping { t3t_interrupting(mut s) } else { t3t_running(mut s) }
+        assert t3t_sends(t3_net_on_http(mut s, wire, t3t_http(401, "{}", ""), t3t_at(1_100))).len() == 0
+        assert s.conn == T3Conn.AuthRequired && s.grant.is_set() && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Active && s.rows[0].sid == ""
+        let _ = t3t_apply(mut s, mut chat, 1_100)
+        assert chat.phase == ChatPhase.Failed && chat.error_msg.contains("reconnect")
+        let (ok, _) = t3_net_ask(mut s, T3Ask { sid: "ses_switchblade_t3_9", title: "t", prompt: "p" }, t3t_at(1_200))
+        assert !ok
+    }
+    let old = t3t_ready()
+    old.grant.expires_at_s = t3t_at(0).s
+    let _ = t3_net_tick(mut old, t3t_at(0))
+    assert old.conn == T3Conn.AuthRequired
+}
+
+test "an abandoned conversation stops and settles by itself from every phase" {
+    // Before the launch answer.
+    let s = t3t_ready()
+    let (launch, _) = t3t_call(t3t_ask(mut s, "Why?", 0), "t3_thread_launch")
+    assert t3t_sends(t3_net_detach(mut s, T3T_SID, false, t3t_at(10))).len() == 0 && s.ops.len() == 0 && s.detached.len() == 1
+    // A new conversation starts beside it.
+    let (ok, other) = t3_net_ask(mut s, T3Ask { sid: "ses_switchblade_t3_2", title: "Next", prompt: "Next?" }, t3t_at(20))
+    assert ok && t3t_sends(other).len() == 1
+    let (intr, _) = t3t_call(t3t_answer(mut s, launch, T3T_ACK, 30), "t3_thread_interrupt")
+    let look = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 40)
+    let (settle, body) = t3t_call(t3t_only_ours(mut s, look, 41), "t3_thread_organize")
+    assert body.contains("\"action\":\"settle\"") && body.contains("\"threadId\":\"thread-a\"")
+    let _ = t3t_answer(mut s, settle, "{\"threadId\":\"thread-a\"}", 50)
+    assert s.detached.len() == 0 && s.ops.len() == 1 && s.ops[0].sid == "ses_switchblade_t3_2" && !s.rows.any(|r: T3Row| -> bool { r.thread_id == "thread-a" })
+    // Running, already stopping, and finished.
+    let running = t3t_ready()
+    let _ = t3t_running(mut running)
+    let _ = t3t_call(t3_net_detach(mut running, T3T_SID, false, t3t_at(1_000)), "t3_thread_interrupt")
+    let stopping = t3t_ready()
+    let intr2 = t3t_interrupting(mut stopping)
+    assert t3t_sends(t3_net_detach(mut stopping, T3T_SID, false, t3t_at(1_010))).len() == 0
+    let look2 = t3t_answer(mut stopping, intr2, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 1_020)
+    let _ = t3t_call(t3t_only_ours(mut stopping, look2, 1_021), "t3_thread_organize")
+    let idle = t3t_ready()
+    t3t_answered(mut idle)
+    let look3 = t3_net_detach(mut idle, T3T_SID, false, t3t_at(1_000))
+    let _ = t3t_call(t3t_only_ours(mut idle, look3, 1_001), "t3_thread_organize")
+}
+
+test "an uncertain thread is forgotten only when the user dismisses it, and never touched" {
+    for dismiss in [true, false] {
+        let s = t3t_ready()
+        let wait = t3t_running(mut s)
+        let _ = t3t_answer(mut s, wait, t3t_status("run-7", "running"), 40)
+        assert t3t_sends(t3_net_detach(mut s, T3T_SID, dismiss, t3t_at(50))).len() == 0 && s.ops.len() == 0 && s.detached.len() == 0
+        assert s.rows.len() == (if dismiss { 0 } else { 1 })
+        assert dismiss || (s.rows[0].kind == T3RowKind.Uncertain && s.rows[0].sid == "")
+    }
+}
+
+test "a long thread list is swept a few at a time and still finishes" {
+    let s = t3t_ready()
+    for i in 0..20u64 {
+        let row = t3t_row(T3RowKind.Active, T3T_GRANT_ID, "n$i", 60)
+        row.runs = 1
+        s.rows.push(row)
+    }
+    s.sweep_due_ns = 1
+    let open = t3t_sends(t3_net_tick(mut s, t3t_at(10)))
+    assert open.len() == T3_MAX_CLEANUP
+    let ms: u64 = 100
+    let rounds: u64 = 0
+    while open.len() > 0 && rounds < 200 {
+        let (wire, body) = (open[0].0, open[0].1.clone())
+        let _ = open.remove(0) ?? (0, "")
+        rounds = rounds + 1
+        ms = ms + 2_000
+        let payload = "{}"
+        for r in s.rows { if body.contains("\"${r.thread_id}\"") { payload = "{\"threadId\":\"${r.thread_id}\",\"runId\":\"${r.run_id}\",\"status\":\"completed\"}" } }
+        if body.contains("t3_thread_read") { for r in s.rows { if body.contains("\"${r.thread_id}\"") { payload = "{\"recentRuns\":[{\"runId\":\"${r.run_id}\",\"ordinal\":1,\"status\":\"completed\"}]}" } } }
+        for (w, b) in t3t_sends(t3t_answer(mut s, wire, payload, ms)) { open.push((w, b.clone())) }
+        assert s.wires.len() <= T3_MAX_CLEANUP
+    }
+    assert s.rows.len() == 0 && s.detached.len() == 0 && rounds == 60
+}
+
+priv fn t3t_row(kind: T3RowKind, grant: str, id: str, age_s: i64) -> T3Row {
+    T3Row { grant_id: grant.clone(), kind, request_id: "sb-$id", thread_id: if kind is T3RowKind.PendingLaunch { "" } else { "thread-$id" }, prev_run_id: "", run_id: if kind is T3RowKind.Active { "run-$id" } else { "" }, created_s: t3t_at(0).s - age_s }
+}
+
+test "a restart resolves only what it can prove" {
+    let other = "ffffffffffffffffffffffffffffffff"
+    let s = t3t_ready()
+    s.rows = [
+        t3t_row(T3RowKind.Active, other, "one", 900), t3t_row(T3RowKind.PendingLaunch, T3T_GRANT_ID, "two", 900), t3t_row(T3RowKind.PendingLaunch, other, "three", 900),
+        t3t_row(T3RowKind.PendingSend, T3T_GRANT_ID, "four", 900), t3t_row(T3RowKind.Uncertain, T3T_GRANT_ID, "five", 900), t3t_row(T3RowKind.PendingLaunch, T3T_GRANT_ID, "six", 60),
+    ]
+    s.sweep_due_ns = 1
+    let sends = t3t_sends(t3_net_tick(mut s, t3t_at(10)))
+    assert sends.len() == 3
+    assert sends[0].1.contains("t3_thread_interrupt") && sends[0].1.contains("\"runId\":\"run-one\"")
+    assert sends[1].1.contains("t3_thread_list") && sends[1].1.contains("\"sb-two\"") && sends[2].1.contains("\"sb-six\"")
+    assert s.rows[2].kind == T3RowKind.Uncertain && s.rows[3].kind == T3RowKind.Uncertain && s.rows[4].kind == T3RowKind.Uncertain
+    // Clean misses prune the old launch of this grant and keep the young one.
+    let ms: u64 = 20
+    let wires: Vec<u64> = [sends[1].0, sends[2].0]
+    for _ in 0..4 {
+        for w in wires { let _ = t3t_answer(mut s, w, "{\"threads\":[]}", ms) }
+        ms = ms + 3_100
+        wires = []
+        for (w, body) in t3t_sends(t3_net_tick(mut s, t3t_at(ms))) { if body.contains("t3_thread_list") { wires.push(w) } }
+    }
+    let kept: Vec<str> = []
+    for r in s.rows { kept.push(r.request_id.clone()) }
+    assert kept == ["sb-one", "sb-three", "sb-four", "sb-five", "sb-six"]
+}
+
+test "disconnect stops its own run, revokes, then forgets the credential" {
+    let s = t3t_ready()
+    let _ = t3t_running(mut s)
+    let (intr, _) = t3t_call(t3_net_disconnect(mut s, t3t_at(1_000)), "t3_thread_interrupt")
+    let look = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 1_010)
+    let (settle, _) = t3t_call(t3t_only_ours(mut s, look, 1_011), "t3_thread_organize")
+    let revoke = t3t_sends(t3t_answer(mut s, settle, "{}", 1_020))
+    assert revoke.len() == 1 && revoke[0].1 == "token=synthetic-token&client_id=synthetic-client" && s.grant.is_set()
+    let _ = t3_net_on_http(mut s, revoke[0].0, t3t_http(200, "{}", ""), t3t_at(1_030))
+    assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.revokes.len() == 0 && s.rows.len() == 0
+    assert s.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { end } && end == T3RevokeEnd.Revoked })
+}
+
+test "an offline disconnect queues the revoke and the next connect sends it first" {
+    let s = t3t_ready()
+    s.conn = T3Conn.Offline
+    s.session = T3Session {}
+    s.rows = [t3t_row(T3RowKind.Active, T3T_GRANT_ID, "one", 10)]
+    // It looks once whether the server is back, then goes on without it.
+    let init = t3t_sends(t3_net_disconnect(mut s, t3t_at(0)))
+    assert init.len() == 1 && init[0].1.contains("\"initialize\"")
+    let revoke = t3t_sends(t3_net_on_http(mut s, init[0].0, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(5)))
+    assert revoke.len() == 1 && revoke[0].1.contains("token=synthetic-token")
+    let effs = t3_net_on_http(mut s, revoke[0].0, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(10))
+    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.SaveRevokes }) && s.revokes.len() == 1 && s.revokes[0].access_token == "synthetic-token"
+    assert !s.grant.is_set() && s.rows.len() == 1 && s.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { end } && end == T3RevokeEnd.Queued })
+    let next = t3t_sends(t3_net_connect(mut s, t3t_flow(), "00112233445566778899aabbccddeeff"))
+    assert next.len() == 2 && next[0].1.contains("token=synthetic-token") && next[1].1.contains("redirect_uris")
+    let _ = t3_net_on_http(mut s, next[0].0, t3t_http(200, "", ""), t3t_at(20))
+    assert s.revokes.len() == 0
+}
+
+/// What the browser brought back, with the exchange safely on record.
+priv fn t3t_callback(mut s: T3NetState, cb: T3Callback) -> Vec<T3Effect> {
+    let effs = t3_net_callback(mut s, cb)
+    if effs.any(|e: T3Effect| -> bool { e is T3Effect.Exchange }) {
+        assert s.unanswered && t3t_sends(effs).len() == 0
+        let more = t3_net_exchange(mut s, true)
+        effs.append_move(move more)
+    }
+    effs
+}
+
+/// Sign in up to the browser; returns the register request's wire already answered.
+priv fn t3t_signing_in(mut s: T3NetState, grant_id: str) {
+    let reg = t3t_sends(t3_net_connect(mut s, t3t_flow(), grant_id))
+    let _ = t3_net_on_http(mut s, reg[reg.len() - 1].0, t3t_http(201, "{\"client_id\":\"client-new\"}", ""), t3t_at(10))
+    assert s.events.any(|e: T3Event| -> bool { e is T3Event.OpenBrowser { url } && url.contains("client_id=client-new") })
+}
+
+test "sign-in ends connected under a new grant, and an older grant's launch stays uncertain" {
+    let s = T3NetState { nonce: "nonce", rows: [t3t_row(T3RowKind.PendingLaunch, T3T_GRANT_ID, "old", 9_000)] }
+    t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
+    let token = t3t_sends(t3t_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "http://127.0.0.1:3773" }))
+    assert token.len() == 1 && token[0].1.contains("code=synthetic-code") && !t3_awaits_callback(s)
+    let effs = t3_net_on_http(mut s, token[0].0, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-new\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", ""), t3t_at(20))
+    // It counts once it is stored, and not before.
+    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.StoreFresh }) && s.conn == T3Conn.Authorizing && !s.grant.is_set()
+    effs = t3_net_on_stored(mut s, true, t3t_at(20))
+    assert s.conn == T3Conn.Ready && s.grant.grant_id == "00112233445566778899aabbccddeeff" && s.grant.access_token == "token-new"
+    assert s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Uncertain && !t3t_sends(effs).any(|c: (u64, str)| -> bool { c.1.contains("t3_thread_list") })
+}
+
+test "a wrong issuer, a refusal and a timeout end the sign-in where it started" {
+    for cb in [T3Callback.Code { code: "c", iss: "http://127.0.0.1:9999" }, T3Callback.Denied { error: "access_denied" }, T3Callback.TimedOut, T3Callback.Failed] {
+        let first = T3NetState {}
+        t3t_signing_in(mut first, T3T_GRANT_ID)
+        assert t3t_callback(mut first, cb).len() == 0 && first.conn == T3Conn.Disconnected && first.auth is .None
+        let again = t3t_ready()
+        again.conn = T3Conn.AuthRequired
+        t3t_signing_in(mut again, "00112233445566778899aabbccddeeff")
+        assert t3t_callback(mut again, cb).len() == 0 && again.conn == T3Conn.AuthRequired && again.grant.grant_id == T3T_GRANT_ID
+    }
+}
+
+test "a thread handed to the user is out of reach of a recovery already under way" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    let _ = t3_net_on_http(mut s, wait, t3t_http(401, "{}", ""), t3t_at(40))
+    // Reconnected: the sweep picks the same thread up under another local id.
+    s.conn = T3Conn.Ready
+    s.session = T3Session { ready: true, id: "session-2", protocol: T3_PROTOCOL }
+    s.sweep_due_ns = 1
+    let (intr, _) = t3t_call(t3_net_tick(mut s, t3t_at(50)), "t3_thread_interrupt")
+    assert s.detached.len() == 1 && t3_net_link(s, T3T_SID) == T3T_LINK
+    let effs = t3_net_release(mut s, T3T_SID)
+    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == intr })
+    assert s.detached.len() == 0 && s.rows.len() == 0
+    assert t3t_sends(t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":\"run-1\",\"status\":\"interrupted\"}", 60)).len() == 0
+    assert t3t_sends(t3_net_tick(mut s, t3t_at(400_000))).len() == 0
+}
+
+test "only a healthy empty lookup prunes an old launch" {
+    for bad in ["http", "lost", "failure", "shape"] {
+        let s = t3t_ready()
+        s.rows = [t3t_row(T3RowKind.PendingLaunch, T3T_GRANT_ID, "old", 900)]
+        s.sweep_due_ns = 1
+        let sends = t3t_sends(t3_net_tick(mut s, t3t_at(10)))
+        let ms: u64 = 20
+        while sends.len() > 0 && ms < 60_000 {
+            let wire = sends[0].0
+            // One bad answer among clean misses is enough to keep the row.
+            if ms == 20 {
+                match bad {
+                    "http" => { let _ = t3_net_on_http(mut s, wire, t3t_http(500, "", ""), t3t_at(ms)) }
+                    "lost" => { let _ = t3t_lose(mut s, wire, ms) }
+                    "failure" => { let _ = t3t_refuse(mut s, wire, "orchestration_error", ms) }
+                    _ => { let _ = t3t_answer(mut s, wire, "{\"rows\":[]}", ms) }
+                }
+            } else { let _ = t3t_answer(mut s, wire, "{\"threads\":[]}", ms) }
+            ms = ms + 3_100
+            sends = t3t_sends(t3_net_tick(mut s, t3t_at(ms)))
+        }
+        assert s.detached.len() == 0 && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.PendingLaunch
+    }
+}
+
+test "disconnect always finishes, without a credential or with one refused halfway" {
+    let bare = T3NetState { conn: T3Conn.AuthRequired }
+    assert t3t_sends(t3_net_disconnect(mut bare, t3t_at(0))).len() == 0
+    assert bare.conn == T3Conn.Disconnected && bare.events.any(|e: T3Event| -> bool { e is T3Event.Disconnected { .. } })
+    let s = t3t_ready()
+    let _ = t3t_running(mut s)
+    let (intr, _) = t3t_call(t3_net_disconnect(mut s, t3t_at(1_000)), "t3_thread_interrupt")
+    let revoke = t3t_sends(t3_net_on_http(mut s, intr, t3t_http(401, "{}", ""), t3t_at(1_010)))
+    assert revoke.len() == 1 && revoke[0].1.starts_with("token=")
+    let _ = t3_net_on_http(mut s, revoke[0].0, t3t_http(200, "", ""), t3t_at(1_020))
+    assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.rows.len() == 1
+}
+
+/// Answer every request with a dropped connection until nothing more is sent.
+priv fn t3t_unplug(mut s: T3NetState, move first: Vec<(u64, str)>, from_ms: u64) {
+    let open = first
+    let ms = from_ms
+    while ms < from_ms + 60_000 {
+        for (w, _) in open { let _ = t3_net_on_http(mut s, w, HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, t3t_at(ms)) }
+        ms = ms + 3_100
+        open = t3t_sends(t3_net_tick(mut s, t3t_at(ms)))
+    }
+}
+
+test "a server that stops mid-run goes offline and its run is cleaned up when it returns" {
+    for stopping in [false, true] {
+        let s = t3t_ready()
+        let wire = if stopping { t3t_interrupting(mut s) } else { t3t_running(mut s) }
+        t3t_unplug(mut s, [(wire, "")], 1_000)
+        assert s.conn == T3Conn.Offline && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Active && s.rows[0].run_id == "run-1"
+        // Back again: a check brings it online and the sweep stops that exact run.
+        s.session = T3Session { ready: true, id: "session-2", protocol: T3_PROTOCOL }
+        let probe: Vec<T3Effect> = []
+        t3_refresh_catalog(mut s, "", mut probe)
+        let (wire2, _) = t3t_call(probe, "orchestrator_capabilities")
+        let _ = t3t_answer(mut s, wire2, T3T_CAPS, 100_000)
+        assert t3t_call(t3_net_tick(mut s, t3t_at(100_010)), "t3_thread_interrupt").1.contains("\"runId\":\"run-1\"")
+    }
+}
+
+test "starting sign-in again drops the first one's replies" {
+    let s = T3NetState { conn: T3Conn.AuthRequired }
+    let first = t3t_sends(t3_net_connect(mut s, t3t_flow(), T3T_GRANT_ID))
+    let effs = t3_net_connect(mut s, T3OAuthFlow { port: 40999, state: "state-2", challenge: "challenge-2", verifier: "verifier-2" }, "00112233445566778899aabbccddeeff")
+    assert effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == first[0].0 })
+    let _ = t3_net_on_http(mut s, first[0].0, t3t_http(201, "{\"client_id\":\"client-1\"}", ""), t3t_at(10))
+    assert !s.events.any(|e: T3Event| -> bool { e is T3Event.OpenBrowser { .. } })
+    let second = t3t_sends(effs)
+    let _ = t3_net_on_http(mut s, second[0].0, t3t_http(201, "{\"client_id\":\"client-2\"}", ""), t3t_at(20))
+    assert s.events.any(|e: T3Event| -> bool { e is T3Event.OpenBrowser { url } && url.contains("client-2") && url.contains("40999") })
+    // It is still a reconnect, so giving up asks to reconnect.
+    let _ = t3t_callback(mut s, T3Callback.TimedOut)
+    assert s.conn == T3Conn.AuthRequired
+}
+
+test "New Thread after the server dropped doesn't forget a run that may still be going" {
+    let s = t3t_ready()
+    let wait = t3t_running(mut s)
+    t3t_unplug(mut s, [(wait, "")], 1_000)
+    let _ = t3_net_detach(mut s, T3T_SID, true, t3t_at(90_000))
+    assert s.ops.len() == 0 && s.rows.len() == 1 && s.rows[0].kind == T3RowKind.Active && s.rows[0].run_id == "run-1"
+}
+
+test "a sign-in still finishing can't undo a disconnect" {
+    for grant in [false, true] {
+        let s = if grant { t3t_ready() } else { T3NetState {} }
+        s.conn = T3Conn.AuthRequired
+        t3t_signing_in(mut s, "00112233445566778899aabbccddeeff")
+        let token = t3t_sends(t3t_callback(mut s, T3Callback.Code { code: "synthetic-code", iss: "" }))
+        assert token.len() == 1
+        let effs = t3_net_disconnect(mut s, t3t_at(20))
+        // The exchange isn't cut off: whatever it issues still has to be revoked.
+        assert !effs.any(|e: T3Effect| -> bool { e is T3Effect.Cancel { wire_id } && wire_id == token[0].0 })
+        for (w, _) in t3t_sends(effs) { let _ = t3_net_on_http(mut s, w, t3t_http(200, "", ""), t3t_at(25)) }
+        let _ = t3_net_on_http(mut s, token[0].0, t3t_http(200, "{\"token_type\":\"Bearer\",\"access_token\":\"token-late\",\"expires_in\":2592000,\"scope\":\"orchestration:read orchestration:operate\"}", ""), t3t_at(30))
+        assert s.conn == T3Conn.Disconnected && !s.grant.is_set() && s.auth is .None && s.revokes.len() == 1
+        assert !s.events.any(|e: T3Event| -> bool { e is T3Event.Connected })
+    }
+}
+
+test "a sign-in that expires during an outage asks to reconnect" {
+    let s = t3t_ready()
+    s.conn = T3Conn.Offline
+    s.grant.expires_at_s = t3t_at(1_000).s
+    let _ = t3_net_tick(mut s, t3t_at(0))
+    assert s.conn == T3Conn.Offline
+    let _ = t3_net_tick(mut s, t3t_at(1_000))
+    assert s.conn == T3Conn.AuthRequired
+}
+
+test "an idle answer about some other run doesn't count as our stop" {
+    for (run, stopped) in [("null", true), ("\"run-1\"", true), ("\"run-7\"", false)] {
+        let s = t3t_ready()
+        let intr = t3t_interrupting(mut s)
+        let _ = t3t_answer(mut s, intr, "{\"threadId\":\"thread-a\",\"runId\":$run,\"status\":\"no_active_run\"}", 1_010)
+        assert t3t_has_stopped(s) == stopped && t3t_is_uncertain(s) == !stopped
+    }
+}
+
+test "a found thread whose first run can't be proven stays inspectable after a restart" {
+    let s = t3t_ready()
+    let find = t3t_lost_launch(mut s)
+    let _ = t3t_answer(mut s, find, "{\"recentRuns\":[{\"runId\":\"run-2\",\"ordinal\":2,\"status\":\"running\"}]}", 40)
+    assert t3t_is_uncertain(s) && s.rows.len() == 1
+    let next = t3t_ready()
+    next.rows = t3_ledger_decode(t3_ledger_encode(s.rows)) ?? []
+    assert next.rows.len() == 1 && next.rows[0].kind == T3RowKind.Uncertain && t3_uncertain_row(next.rows) is .Some(r) && r.link == T3T_LINK
+    next.sweep_due_ns = 1
+    assert t3t_sends(t3_net_tick(mut next, t3t_at(1_000_000))).len() == 0 && next.rows.len() == 1
+}
+
+test "a sweep that gives up on a thread saves that and refreshes the hint" {
+    let s = t3t_ready()
+    s.rows = [t3t_row(T3RowKind.PendingSend, T3T_GRANT_ID, "sb-lost", 10)]
+    s.sweep_due_ns = 1
+    let effs = t3_net_tick(mut s, t3t_at(10))
+    assert s.rows[0].kind == T3RowKind.Uncertain && effs.any(|e: T3Effect| -> bool { e is T3Effect.SaveLedger })
+    assert s.events.any(|e: T3Event| -> bool { e is T3Event.Status })
+    // Nothing changed the second time.
+    s.sweep_due_ns = 1
+    assert t3_net_tick(mut s, t3t_at(20)).len() == 0
+}

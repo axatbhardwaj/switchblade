@@ -102,7 +102,7 @@ priv fn footer_hint_key(mode: ViewMode, label: str) -> (u32, u32) {
         }
         ViewMode.Chat => match label {
             "Paste" => (KEY_RETURN, MOD_CMD)
-            "Open in OpenCode" => ('j', MOD_CMD)
+            "Open in OpenCode" | "Open in T3 Code" => ('j', MOD_CMD)
             "Open Settings" => (',', MOD_CMD)
             "Stop" | "Dismiss" => (KEY_ESCAPE, 0)
             "Copy" => ('c', MOD_CMD | MOD_SHIFT)
@@ -162,6 +162,11 @@ priv fn app_handle_footer_hint_click(mut st: LauncherState, mut vs: LauncherView
     if label == "Actions" {
         if st.mode is ViewMode.Windows { app_win_layouts_ensure_loaded(mut st) }
         app_open_actions(mut st, host)
+        return true
+    }
+    if st.mode is ViewMode.Chat && st.chat.backend is AiBackend.T3Code && (label == "Try Again" || label == "Reconnect") {
+        // Never by way of Return: the server can be back since the button was drawn, and then Return sends.
+        let _ = app_ai_t3_setup_action(mut st, now_ns)
         return true
     }
     match st.mode {

@@ -148,6 +148,10 @@ pub fn ContextAttachment.workspace_dir(ctx: ContextAttachment, home: str) -> str
     if slash == 0 { "/" } else { p[0..slash].clone() }
 }
 
+/// Which server owns a conversation. Fixed once it has a first question.
+@derive(Eq, Copy)
+pub enum AiBackend { OpenCode, T3Code }
+
 @derive(Eq, Copy)
 pub enum ChatPhase { Staged, WaitingFirstToken, Streaming, Complete, Failed }
 
@@ -163,6 +167,7 @@ pub struct ToolPill {
 /// `Read` by title case); a bare permission notice maps to "" because the header pill already says it.
 priv fn chat_tool_label(name: str) -> str {
     let raw: str = std.text.trim(name)
+    if raw.starts_with("Needs input") || raw.starts_with("Needs approval in ") { return "" }
     let from: u64 = if std.text.starts_with(raw, "Needs approval") { (find_sub_from(raw, "· ", 0) ?? return "") + "· ".len() } else { 0 }
     let base: str = std.text.trim(raw[from..raw.len()])
     match std.text.lower(base) {
@@ -273,6 +278,11 @@ pub struct ChatCodeFence {
 
 pub struct ChatState {
     pub gen: u64 = 1
+    pub backend: AiBackend = AiBackend.OpenCode
+    /// T3 Code: a stop was asked for and the server hasn't confirmed it.
+    pub stopping: bool = false
+    /// T3 Code: the one follow-up waiting for that stop.
+    pub held_prompt: str = ""
     /// True when an existing `chat-gen.txt` could not be read (blocks overwriting it).
     pub gen_read_failed: bool = false
     pub session_created: bool = false
@@ -280,7 +290,8 @@ pub struct ChatState {
     pub adopted_title: str = ""
     pub adopted_dir: str = ""
     pub adopted_status: OcStatus = OcStatus.Idle
-    /// An AI command run's own session id (see `ai_run_sid`); "" for the rolling Ask AI slot.
+    /// An AI command run's own session id (see `ai_run_sid`) or a T3 Code conversation's local id; "" for
+    /// the rolling OpenCode Ask AI slot.
     pub run_sid: str = ""
     /// The AI command whose answer this transcript shows as a result view; "" for a normal thread.
     pub result_title: str = ""
@@ -299,6 +310,8 @@ pub struct ChatState {
     pub ask_started_ns: u64 = 0
     pub ttft_ms: u32 = 0
     pub error_msg: str = ""
+    /// What Return does about the error, or "" for the usual retry.
+    pub error_hint: str = ""
     pub gap_detected: bool = false
     pub copied_fence_idx: Option<u32> = Option<u32>.None
     pub pending_perm_id: str = ""
@@ -454,6 +467,7 @@ priv fn chat_arm_turn_wait(mut st: ChatState, now_ns: u64) {
     st.last_activity_ns = now_ns
     st.ttft_ms = 0
     st.error_msg = ""
+    st.error_hint = ""
     st.gap_detected = false
     st.tools = []
     st.auto_scroll = true

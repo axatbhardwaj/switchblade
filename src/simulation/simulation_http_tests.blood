@@ -9,6 +9,7 @@ pub struct HttpSimRequest {
     pub url: str
     pub flags: u64
     pub body_len: u64
+    pub body: str = ""
     pub cancelled: bool = false
 }
 
@@ -22,17 +23,19 @@ priv struct HttpSimState {
     cancelled: Vec<u64> = []
     queue: Vec<HttpSimQueued> = []
     reject_sends: bool = false
+    refused: u64 = 0
 }
 
 /// Stateful control handle paired with `Http.Sim` for inspecting outbound requests and queuing
 /// deterministic responses, streaming frames, and faults.
 pub shareable service HttpSimControl {
-    fn record_send(req_id: u64, method: str, url: str, flags: u64, body_len: u64) -> bool
+    fn record_send(req_id: u64, method: str, url: str, flags: u64, body: str) -> bool
     fn record_cancel(req_id: u64) -> bool
     fn push_event(event: HttpEvent, allow_cancelled: bool)
     fn drain_events() -> Vec<HttpEvent>
     fn requests() -> Vec<HttpSimRequest>
     fn set_reject_sends(reject: bool)
+    fn refused() -> u64
     fn cancelled_ids() -> Vec<u64>
     fn reset()
 }
@@ -62,7 +65,7 @@ pub layer HttpSimStore(): HttpSimControl {
     let state: std.sync.Shared<std.sync.Mutex<HttpSimState>> =
         std.sync.Shared.new_mutex<HttpSimState>(HttpSimState {})
 
-    fn record_send(req_id: u64, method: str, url: str, flags: u64, body_len: u64) -> bool {
+    fn record_send(req_id: u64, method: str, url: str, flags: u64, body: str) -> bool {
         let accepted = false
         std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
             if !st.reject_sends {
@@ -71,11 +74,12 @@ pub layer HttpSimStore(): HttpSimControl {
                     method: method.clone(),
                     url: url.clone(),
                     flags,
-                    body_len,
+                    body_len: body.len(),
+                    body: body.clone(),
                     cancelled: false,
                 })
                 accepted = true
-            }
+            } else { st.refused = st.refused + 1 }
         })
         accepted
     }
@@ -125,6 +129,7 @@ pub layer HttpSimStore(): HttpSimControl {
                     url: r.url.clone(),
                     flags: r.flags,
                     body_len: r.body_len,
+                    body: r.body.clone(),
                     cancelled: r.cancelled,
                 })
             }
@@ -136,6 +141,13 @@ pub layer HttpSimStore(): HttpSimControl {
         std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState =>
             st.reject_sends = reject
         })
+    }
+
+    /// How many sends were turned away since the last reset.
+    fn refused() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<HttpSimState, ()>(state, { mut st: HttpSimState => out = st.refused })
+        out
     }
 
     fn cancelled_ids() -> Vec<u64> {
@@ -161,7 +173,7 @@ pub layer Http.Sim: Http needs { HttpSimControl } {
         let _ = host
         if req_id == 0 { return false }
         if !(http_encode_spec(spec) is .Some) { return false }
-        HttpSimControl.record_send(req_id, spec.method, spec.url, spec.flags, body.len())
+        HttpSimControl.record_send(req_id, spec.method, spec.url, spec.flags, host_bytes_to_str(body, body.len(), false))
     }
 
     fn cancel(host: HostHandle, req_id: u64) -> bool {

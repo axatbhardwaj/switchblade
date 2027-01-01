@@ -1,0 +1,53 @@
+/// What T3 Code has to tell the user. A message they have to act on stays until it was really on screen.
+namespace switchblade
+
+/// How long a message has to be drawn in the open panel to count as seen, and how long it is shown for that.
+priv const T3_SEEN_NS: u64 = 5_000_000_000
+priv const T3_SHOW_NS: u64 = 6_000_000_000
+
+/// Say `msg` in the footer. It is gone with the panel, so anything the user has to act on, or would miss, is also
+/// a desktop notification. Nobody can tell whether that one was seen, so a `must_act` message waits here too.
+priv fn app_t3_tell(mut st: LauncherState, host: HostHandle, msg: str, must_act: bool, now_ns: u64) needs { Notify } {
+    app_set_toast(mut st, msg, now_ns)
+    if !st.is_live() { return () }
+    if must_act && !st.live.t3.unseen.any(|m: str| -> bool { m == msg }) { st.live.t3.unseen.push(msg.clone()) }
+    if must_act || !st.visible { let _ = host_notify_timer(host, "Switchblade", msg) }
+}
+
+/// The waiting message that is in the footer now.
+@budget(max_heap_allocs: 0)
+priv fn app_t3_unseen_up(st: LauncherState) -> Option<u64> {
+    if !st.visible { return .None }
+    for i in 0..st.live.t3.unseen.len() { if st.live.t3.unseen[i] == st.overlay.toast { break Option<u64>.Some(i) } } else { Option<u64>.None }
+}
+
+/// A frame was drawn. Keys and clicks that follow are about what it showed, whatever arrives before them.
+priv fn app_t3_note_drawn(mut st: LauncherState, vs: LauncherViewState, now_ns: u64) {
+    let run = if st.is_live() && st.visible && st.mode is ViewMode.Chat && !vs.card_open { chat_shown_run(st.chat) } else { Option<T3Row>.None }
+    if run != st.live.t3.shown_run { st.live.t3.shown_run = run }
+    // Not every view has a footer, so only a frame that has the message in it counts.
+    if app_t3_unseen_up(st) is .None { return () }
+    let there = !vs.card_open && vs.panel_h > PANEL_H - 0.5 && std.text.contains(bytes_into_str(vs.text), st.overlay.toast)
+    if !there { st.overlay.feedback.drawn_ns = 0 } else if st.overlay.feedback.drawn_ns == 0 {
+        st.overlay.feedback.drawn_ns = now_ns
+        st.overlay.toast_until_ns = now_ns + T3_SHOW_NS
+    }
+}
+
+/// Bring back what still waits to be seen, one at a time, once the footer is free. Hidden, replaced or cleared
+/// too early, a message starts again. The record of an access nobody has on file goes with the last one.
+priv fn app_t3_show_unseen(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if st.live.t3.unseen.len() == 0 { return () }
+    if !st.visible { st.overlay.feedback.drawn_ns = 0; return () }
+    let up = app_t3_unseen_up(st) ?? {
+        if st.overlay.toast.len() == 0 { app_set_toast(mut st, st.live.t3.unseen[0].clone(), now_ns) }
+        return ()
+    }
+    if st.overlay.feedback.drawn_ns == 0 || now_ns < st.overlay.feedback.drawn_ns + T3_SEEN_NS { return () }
+    let seen = st.live.t3.unseen[up].clone()
+    st.live.t3.unseen.retain(|m: str| -> bool { m != seen })
+    if st.live.t3.unseen.len() == 0 {
+        let effs = t3_net_told(mut st.live.http.t3)
+        app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
+    }
+}

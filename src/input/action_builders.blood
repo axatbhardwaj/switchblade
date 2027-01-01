@@ -20,14 +20,15 @@ priv fn build_hotkey_actions(existing: Option<UserHotkey>) -> Vec<RowAction> {
 
 priv fn build_chat_actions(chat: ChatState) -> Vec<RowAction> {
     let out: Vec<RowAction> = []
-    if ChatState.needs_permission(chat) { act_push_oc_perm_actions(mut out) }
+    let on_t3 = chat.backend is AiBackend.T3Code
+    if ChatState.needs_permission(chat) && !on_t3 { act_push_oc_perm_actions(mut out) }
     let g_ans = out.len()
     if ChatState.last_assistant_text(chat).len() > 0 {
         out.push(act_make(RowActionKind.ChatPasteAnswer, "Paste Answer", "doc.on.clipboard", "⌘↵"))
         out.push(act_make(RowActionKind.ChatCopyAnswer, "Copy Answer", "doc.on.doc", "⌘⇧C"))
     }
     if chat.result_title.len() > 0 { out.push(act_make(RowActionKind.AiContinueInChat, "Continue in Chat", "bubble.left.and.text.bubble.right", "⇥")) }
-    if chat.result_title.len() == 0 {
+    if chat.result_title.len() == 0 && !on_t3 {
         out.push(act_make_kw(RowActionKind.ChatAttachScreenRegion, ActionSpec { title: "Attach Screen Region", symbol: "camera.viewfinder", shortcut: "", keywords: "capture screenshot region area selection screen image attach" }))
         out.push(act_make_kw(RowActionKind.ChatAttachActiveWindow, ActionSpec { title: "Attach Active Window", symbol: "macwindow", shortcut: "", keywords: "capture screenshot window active app screen image attach" }))
     }
@@ -38,8 +39,8 @@ priv fn build_chat_actions(chat: ChatState) -> Vec<RowAction> {
     if chat.result_title.len() == 0 {
         out.push(act_make(RowActionKind.ChatSwitchModel, "Switch Model", "cpu", "⌘M"))
     }
-    if ChatState.is_adopted(chat) || chat.turns.len() > 0 || chat.session_created {
-        out.push(act_make(RowActionKind.ChatOpenInOpenCode, "Open in OpenCode", "arrow.up.forward.app", "⌘J"))
+    if chat_can_open(chat) {
+        out.push(act_make(RowActionKind.ChatOpenInOpenCode, "Open in ${chat.server.display_name()}", "arrow.up.forward.app", "⌘J"))
     }
     if ChatState.is_adopted(chat) {
         out.push(act_make(RowActionKind.OcCopySessionId, "Copy Session ID", "doc.on.doc", "⌘C"))

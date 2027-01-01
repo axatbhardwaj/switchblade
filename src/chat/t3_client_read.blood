@@ -1,0 +1,179 @@
+/// Paged reads of one T3 Code run: the approval scan over its activity, and the finished answer collected
+/// newest page first, then item by item where the server cut a long message off.
+namespace switchblade
+
+priv fn t3_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if json_get(value, "items") is .Some(std.json.Value.List { items }) { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// Where the next older page starts, or `None` when this run has no older items to read.
+/// `hasMore` is ignored: on a backward read it describes newer items.
+priv fn t3_older_page(mut scan: T3Scan, value: std.json.Value, prev_run_id: str) -> Result<Option<u64>, ()> {
+    let items = t3_items(value)
+    // Other runs can take turns with this one, so their items prove nothing. Our previous run had ended before
+    // this one began, so everything from it on back is older.
+    if prev_run_id.len() > 0 && items.any(|it: std.json.Value| -> bool { json_str(it, "runId") == prev_run_id }) { return .Ok(.None) }
+    let raw = json_num_text(value, "earlierPosition") ?? return .Ok(.None)
+    let earlier = parse_u64(raw) ?? return .Err(())
+    if scan.before is .Some(prev) && earlier >= prev { return .Err(()) }
+    .Ok(.Some(earlier))
+}
+
+priv fn t3_on_activity(mut s: T3NetState, mut op: T3Op, reply: T3Reply, detached: bool, now: T3Clock, mut out: Vec<T3Effect>) {
+    if t3_thread_gone(reply) { t3_on_deleted(mut s, mut op, detached, mut out); return () }
+    // Neither an approval nor its answer adds time once the time is up. The deadline check that follows stops it.
+    if t3_out_of_time(op, now) {
+        op.scan = T3Scan {}
+        return ()
+    }
+    let value = match reply {
+        T3Reply.Data { value } => value
+        _ => {
+            op.scan = T3Scan {}
+            return ()
+        }
+    }
+    let pending = if json_get(value, "thread") is .Some(th) { json_u64(th, "pendingRequestCount", 0) } else { 0 }
+    if pending > 0 {
+        for it in t3_items(value) {
+            let kind = json_str(it, "type")
+            if json_str(it, "runId") != op.run_id || json_str(it, "status") != "waiting" || (kind != "approval_request" && kind != "user_input_request") { continue }
+            op.scan = T3Scan {}
+            let pill = if kind == "approval_request" { T3_PILL_APPROVAL } else { T3_PILL_INPUT }
+            if !(op.phase is T3Phase.NeedsApproval) {
+                op.phase = T3Phase.NeedsApproval
+                op.approval_ns = now.ns
+            }
+            // A second wait renames the pill that is up.
+            if op.pill != pill {
+                op.pill = pill.clone()
+                t3_push_chat(mut s, op.sid, OcEvent.Tool { state: ToolState.NeedsApproval, call_id: "t3_approval:${op.run_id}", name: pill })
+            }
+            return ()
+        }
+        let older = t3_older_page(mut op.scan, value, op.prev_run_id)
+        if older is .Ok(.Some(p)) {
+            op.scan.before = .Some(p)
+            return ()
+        }
+    }
+    op.scan = T3Scan {}
+    t3_resume_running(mut s, mut op, now)
+}
+
+// --- Reading a finished answer ---
+
+priv fn t3_read_next(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
+    if op.scan.active {
+        let before = if op.scan.before is .Some(p) { ",\"beforePosition\":$p" } else { "" }
+        t3_send(mut s, mut op, T3WireKind.Messages, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"view\":\"messages\",\"limit\":50,\"maxCharsPerItem\":$T3_MAX_CHARS$before}", mut out)
+        return ()
+    }
+    // Oldest first: finish each message before spending room on the next one.
+    let used: u64 = 0
+    let parts: Vec<str> = []
+    for it in op.scan.items {
+        if used > CHAT_MAX_OUTPUT_BYTES { break () }
+        used = used + it.text.len()
+        if it.next is .Some(offset) && used <= CHAT_MAX_OUTPUT_BYTES {
+            t3_send(mut s, mut op, T3WireKind.ItemText, "t3_thread_read", "{\"threadId\":${jstr(op.thread_id)},\"itemId\":${jstr(it.id)},\"textOffset\":$offset,\"maxCharsPerItem\":$T3_MAX_CHARS}", mut out)
+            return ()
+        }
+        if it.text.len() > 0 { parts.push(it.text.clone()) }
+    }
+    let text = std.text.join(parts, "\n\n")
+    if text.len() == 0 {
+        t3_fail(mut s, mut op, 0, "T3 Code finished without a written answer — press Ctrl+J to open it")
+    } else {
+        // Chat cuts text over the limit and says so.
+        t3_push_chat(mut s, op.sid, OcEvent.TextEnded { msg_id: op.run_id.clone(), ordinal: 0, text })
+        t3_push_chat(mut s, op.sid, OcEvent.Idle)
+    }
+    t3_rest(mut op, T3Fate.Answered)
+}
+
+/// The answer went with its thread. The question did run, so asking it again is for the user to decide.
+priv fn t3_answer_gone(mut s: T3NetState, mut op: T3Op, mut out: Vec<T3Effect>) {
+    t3_fail(mut s, mut op, 0, "The thread was deleted in T3 Code, and its answer with it")
+    t3_forget_thread(mut s, mut op, mut out)
+    t3_rest(mut op, T3Fate.Maybe)
+}
+
+priv fn t3_read_failed(mut s: T3NetState, mut op: T3Op) {
+    t3_fail(mut s, mut op, 0, "Couldn't read the full answer — press Ctrl+J to open it in T3 Code")
+    t3_rest(mut op, T3Fate.Unread)
+}
+
+/// Where an item's text continues: `Ok(None)` when it's complete, `Err` when the server made no progress.
+priv fn t3_next_offset(item: std.json.Value, from: u64) -> Result<Option<u64>, ()> {
+    if !json_bool(item, "textTruncated", false) { return .Ok(.None) }
+    let next = json_u64(item, "nextTextOffset", 0)
+    // Text has to come with it, or a broken server could keep this going forever.
+    if next > from && json_str(item, "text").len() > 0 { .Ok(.Some(next)) } else { .Err(()) }
+}
+
+priv fn t3_on_messages(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock, mut out: Vec<T3Effect>) {
+    let value = match reply {
+        T3Reply.Data { value } => value
+        T3Reply.Failure { .. } => {
+            if t3_thread_gone(reply) { t3_answer_gone(mut s, mut op, mut out) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
+        _ => {
+            if t3_back_off(mut op, now) { return () }
+            if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, false) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
+    }
+    op.tries = 0
+    for it in t3_items(value) {
+        let id = json_str(it, "itemId")
+        if json_str(it, "type") != "assistant_message" || json_str(it, "runId") != op.run_id || !t3_id_ok(id) { continue }
+        if op.scan.items.any(|k: T3Item| -> bool { k.id == id }) { continue }
+        let next = match t3_next_offset(it, 0) {
+            .Ok(n) => n
+            .Err(_) => { t3_read_failed(mut s, mut op); return () }
+        }
+        op.scan.items.push(T3Item { id, position: json_u64(it, "position", 0), text: json_str(it, "text"), next })
+    }
+    match t3_older_page(mut op.scan, value, op.prev_run_id) {
+        .Ok(.Some(p)) => op.scan.before = .Some(p)
+        .Ok(.None) => {
+            op.scan.active = false
+            op.scan.items.sort_by(|a: T3Item, b: T3Item| -> std.Ordering { std.Ord.cmp(a.position, b.position) })
+        }
+        .Err(_) => t3_read_failed(mut s, mut op)
+    }
+}
+
+priv fn t3_on_item_text(mut s: T3NetState, mut op: T3Op, reply: T3Reply, now: T3Clock, mut out: Vec<T3Effect>) {
+    let value = match reply {
+        T3Reply.Data { value } => value
+        T3Reply.Failure { .. } => {
+            if t3_thread_gone(reply) { t3_answer_gone(mut s, mut op, mut out) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
+        _ => {
+            if t3_back_off(mut op, now) { return () }
+            if reply is T3Reply.Unreachable { t3_lose_server(mut s, mut op, false) } else { t3_read_failed(mut s, mut op) }
+            return ()
+        }
+    }
+    op.tries = 0
+    for i in 0..op.scan.items.len() {
+        let from = op.scan.items[i].next ?? continue
+        for it in t3_items(value) {
+            if json_str(it, "itemId") != op.scan.items[i].id { continue }
+            op.scan.items[i].text.push(json_str(it, "text"))
+            match t3_next_offset(it, from) {
+                .Ok(n) => op.scan.items[i].next = n
+                .Err(_) => t3_read_failed(mut s, mut op)
+            }
+            return ()
+        }
+        break ()
+    }
+    t3_read_failed(mut s, mut op)
+}

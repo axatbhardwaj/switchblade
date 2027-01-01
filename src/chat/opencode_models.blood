@@ -66,7 +66,22 @@ pub struct OcServerStatus {
     pub default_model_name: str = ""
     pub default_model_free: bool = false
     pub models: Vec<OcModelInfo> = []
+    /// Who answers, for labels; "" is OpenCode.
+    pub backend_name: str = ""
+    /// Models the server says it left out of `models`.
+    pub omitted_models: u64 = 0
+    /// The run from an earlier chat that a blank one points at, because it may still be going.
+    pub earlier_run: Option<T3Row> = Option<T3Row>.None
+    /// This chat has no confirmed thread to open yet.
+    pub nothing_to_open: bool = false
+    /// Why the backend can't be used at all here, for a blank chat; "" when it can.
+    pub unusable: str = ""
+    /// Only a restart helps, so there is nothing to try again.
+    pub needs_restart: bool = false
 }
+
+/// The name to show for the server behind a chat.
+pub fn OcServerStatus.display_name(s: OcServerStatus) -> str { if s.backend_name.len() > 0 { s.backend_name.clone() } else { "OpenCode" } }
 
 /// Format `providerID/id` or `providerID/id#variant`.
 pub fn OcModelInfo.ref_str(m: OcModelInfo, variant: str) -> str {
@@ -279,11 +294,11 @@ priv fn oc_build_model_choices(status: OcServerStatus, query: str) -> Vec<OcMode
     } else if status.default_model.len() > 0 {
         status.default_model.clone()
     } else {
-        "Use OpenCode's default"
+        "Use ${status.display_name()}'s default"
     }
     let def_row = OcModelChoice {
         ref_str: "",
-        title: "Server default",
+        title: if status.backend_name.len() > 0 { "Fastest available" } else { "Server default" },
         subtitle: def_sub,
         free: status.default_model_free,
         is_default: true,

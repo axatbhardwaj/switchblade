@@ -1,0 +1,94 @@
+/// T3 Code's private files in the launcher: the thread list, the sign-in and the revoke queue. A file that
+/// can't be read, or holds something that wasn't loaded, is never replaced or removed.
+namespace switchblade
+
+/// Load all three at start. Returns the stored sign-in, which the caller uses only while T3 Code is on.
+priv fn app_t3_load_files(mut st: LauncherState) -> Option<T3Grant> needs { std.sys.Fs } {
+    match t3_read_file(st.live.t3.home, T3_REVOKE_FILE) {
+        ConfigRead.Missing => ()
+        ConfigRead.Failed => st.live.http.t3.revokes_blocked = true
+        ConfigRead.Text { text } => match t3_revokes_decode(text) {
+            .Some(items) => {
+                st.live.http.t3.revokes = items
+                st.live.http.t3.unanswered = t3_revokes_unanswered(text)
+            }
+            .None => st.live.http.t3.revokes_blocked = true
+        }
+    }
+    match t3_read_file(st.live.t3.home, T3_LEDGER_FILE) {
+        ConfigRead.Missing => ()
+        ConfigRead.Failed => st.live.http.t3.ledger_blocked = true
+        ConfigRead.Text { text } => match t3_ledger_decode(text) {
+            .Some(rows) => st.live.http.t3.rows = rows
+            .None => st.live.http.t3.ledger_blocked = true
+        }
+    }
+    match t3_read_file(st.live.t3.home, T3_GRANT_FILE) {
+        ConfigRead.Missing => .None
+        ConfigRead.Failed => {
+            st.live.http.t3.grant_blocked = true
+            .None
+        }
+        ConfigRead.Text { text } => {
+            let grant = t3_grant_decode(text)
+            // With unreadable settings nobody knows whether T3 Code is on, so a good sign-in stays put too.
+            st.live.http.t3.grant_blocked = grant is .None || st.overrides.read_failed
+            grant
+        }
+    }
+}
+
+priv fn app_t3_save_ledger(mut st: LauncherState) needs { Store } {
+    let saved = app_t3_owns(st) && !st.live.http.t3.ledger_blocked && t3_write_file(st.live.t3.home, T3_LEDGER_FILE, t3_ledger_encode(st.live.http.t3.rows))
+    st.live.http.t3.ledger_dirty = !saved
+}
+
+priv fn app_t3_save_revokes(mut st: LauncherState) needs { Store } {
+    let text = if st.live.http.t3.revokes.len() > 0 || st.live.http.t3.unanswered { t3_revokes_encode(st.live.http.t3.revokes, st.live.http.t3.unanswered) } else { "" }
+    st.live.http.t3.revokes_dirty = !app_t3_owns(st) || st.live.http.t3.revokes_blocked || !t3_write_file(st.live.t3.home, T3_REVOKE_FILE, text)
+}
+
+/// A credential still has to be revoked and isn't in the queue on disk.
+priv fn app_t3_revoke_unsaved(st: LauncherState) -> bool { st.live.http.t3.revokes_dirty && st.live.http.t3.revokes.len() > 0 }
+
+/// Put the new sign-in in place of the stored one. Not while that one's revoke isn't safely queued, because then
+/// its file is the only copy that can still be revoked.
+priv fn app_t3_store_fresh(st: LauncherState) -> bool needs { Store } {
+    let grant = st.live.http.t3.fresh ?? return false
+    app_t3_owns(st) && !st.live.http.t3.grant_blocked && !app_t3_revoke_unsaved(st) && t3_write_file(st.live.t3.home, T3_GRANT_FILE, t3_grant_encode(grant))
+}
+
+/// Remove the stored sign-in, under the same rule.
+priv fn app_t3_drop_grant(mut st: LauncherState) needs { Store } {
+    if !app_t3_owns(st) || st.live.http.t3.grant_blocked || app_t3_revoke_unsaved(st) { return () }
+    if !t3_write_file(st.live.t3.home, T3_GRANT_FILE, "") { st.live.http.t3.events.push(T3Event.Notice { msg: "Couldn't remove the saved T3 Code sign-in", act: true }) }
+}
+
+/// Why a new sign-in would overwrite something that still matters, or "" when it can start.
+priv fn app_t3_connect_refusal(mut st: LauncherState) -> str needs { Store } {
+    if st.overrides.read_failed { return "Fix overrides.tsv, then restart Switchblade. Its settings can't be read, so T3 Code can't connect" }
+    let bad = if st.live.http.t3.grant_blocked { T3_GRANT_FILE } else if st.live.http.t3.revokes_blocked { T3_REVOKE_FILE } else { "" }
+    if bad.len() > 0 {
+        return "$T3_DO_REVOKE, under Settings → Sharing & access. Then delete $bad in Switchblade's config folder and restart Switchblade. That file can't be read"
+    }
+    // The stored sign-in may be the only copy of the last one, so a new one can't replace it yet.
+    if app_t3_revoke_unsaved(st) { app_t3_save_revokes(mut st) }
+    if app_t3_revoke_unsaved(st) { "Couldn't save the last sign-out. Check t3_pending_revoke.json in Switchblade's config folder" } else { "" }
+}
+
+/// What a disconnect left for the user to do, or "" when it is complete.
+priv fn app_t3_disconnect_notice(st: LauncherState, end: T3RevokeEnd, saved: bool) -> str {
+    let access = "T3 Code → Settings → Sharing & access"
+    let msg = if !saved { "$T3_DO_REVOKE, under Settings → Sharing & access. Disconnected for now, but this couldn't be saved, so T3 Code may be back after a restart" }
+        else if st.live.http.t3.grant_blocked { "$T3_DO_REVOKE, under Settings → Sharing & access. Then delete $T3_GRANT_FILE, which couldn't be read. T3 Code is only disconnected here" }
+        else {
+            match end {
+                T3RevokeEnd.Revoked | T3RevokeEnd.Cancelled => ""
+                T3RevokeEnd.Queued => if app_t3_revoke_unsaved(st) { "$T3_DO_REVOKE, under Settings → Sharing & access. T3 Code is only disconnected here, and the revoke couldn't be queued" } else { "Disconnected locally — T3 Code was unreachable; revoke will retry automatically or revoke in $access" }
+                T3RevokeEnd.Missing => "$T3_DO_CHECK, under Settings. Disconnected here, but there was no saved sign-in to revoke"
+            }
+        }
+    if end is T3RevokeEnd.Cancelled || (!st.live.http.t3.ledger_blocked && st.live.http.t3.rows.len() == 0) { return msg }
+    let runs = if st.live.http.t3.ledger_blocked { "Couldn't read $T3_LEDGER_FILE, so check T3 Code for runs that are still going" } else { "Some runs may still be going there. Check T3 Code" }
+    if msg.len() > 0 { "$msg. $runs" } else { "Disconnected from T3 Code. $runs" }
+}

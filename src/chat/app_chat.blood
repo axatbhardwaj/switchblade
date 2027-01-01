@@ -46,14 +46,9 @@ priv fn app_adopt_oc_session(
     if sid.len() == 0 { return () }
     UsageStore.record_launch(mut st.catalog.usage, "oc:$sid", st.query, now_epoch_s())
     save_usage_store(st.home, st.catalog.usage)
-    if !ChatState.is_adopted(st.chat) {
-        app_chat_stop(mut st, host, now_ns)
-        if st.chat.turns.len() > 0 || st.chat.session_created {
-            let old_sid = ChatState.session_id(st.chat)
-            app_oc_delete(mut st, host, old_sid)
-        }
-    }
+    if !ChatState.is_adopted(st.chat) { app_chat_leave_session(mut st, host, now_ns) }
     ChatState.adopt(mut st.chat, sid, title, dir_name)
+    app_ai_sync_server(mut st)
     st.chat.adopted_status = OcStatus.from_code(status_code)
     st.chat.pending_perm_id = oc_sessions_perm_id_for(st.live.oc_sessions, sid)
     app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
@@ -262,9 +257,35 @@ priv fn app_chat_title_from(turns: Vec<ChatTurn>) -> str {
 priv fn app_chat_reset_state(st: LauncherState, gen: u64) -> ChatState {
     let next = ChatState.new(gen)
     next.gen_read_failed = st.chat.gen_read_failed
-    next.server = st.chat.server.clone()
+    next.server = if st.chat.backend is AiBackend.OpenCode { st.chat.server.clone() } else { st.live.http.oc.status.clone() }
     next.configured_model = st.overrides.ai_model.clone()
     next
+}
+
+/// Replace the open chat with a blank one on the backend new conversations use.
+priv fn app_chat_start_over(mut st: LauncherState, gen: u64) {
+    st.chat = app_chat_reset_state(st, gen)
+    app_ai_claim_chat(mut st)
+}
+
+/// Empty the composer.
+priv fn app_chat_clear_composer(mut st: LauncherState) {
+    app_set_query_plain(mut st, "")
+    st.input.query_w = 0.0
+    st.input.query_caret_x = 0.0
+    st.input.query_sel_x0 = 0.0
+    st.input.query_sel_x1 = 0.0
+}
+
+/// Stop the open chat's turn and let its session go; true when it had one.
+priv fn app_chat_leave_session(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { Http, Store } {
+    let backend = st.chat.backend
+    let sid = ChatState.session_id(st.chat)
+    let had = st.chat.turns.len() > 0 || st.chat.session_created
+    // A T3 Code thread is stopped by its own cleanup record, which outlives this chat.
+    if backend is AiBackend.OpenCode { app_chat_stop(mut st, host, now_ns) } else { app_t3_note_dropped(mut st, st.chat, !(st.visible && st.mode is ViewMode.Chat)) }
+    if had { app_ai_drop_session(mut st, host, backend, sid, now_ns) }
+    had
 }
 
 priv fn app_save_chat_gen(st: LauncherState, gen: u64) needs { Store } {
@@ -287,13 +308,15 @@ priv fn app_chat_dispatch_ask(mut st: LauncherState, host: HostHandle, sid: str,
 priv fn app_chat_submit(mut st: LauncherState, host: HostHandle, prompt: str, now_ns: u64) needs { Http, Store } {
     let trimmed: str = std.text.trim(prompt)
     if trimmed.len() > 0 || st.chat.attachments.len() > 0 {
+        if !app_ai_accepts_ask(mut st, now_ns) { return () }
         if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, now_ns) }
+        app_ai_claim_chat(mut st)
+        if st.chat.backend is AiBackend.T3Code {
+            app_t3_submit(mut st, host, trimmed, now_ns)
+            return ()
+        }
         st.chat.file_picker = ChatFilePicker {}
-        app_set_query_plain(mut st, "")
-        st.input.query_w = 0.0
-        st.input.query_caret_x = 0.0
-        st.input.query_sel_x0 = 0.0
-        st.input.query_sel_x1 = 0.0
+        app_chat_clear_composer(mut st)
         app_clear_toast(mut st)
         st.chat.copied_fence_idx = Option<u32>.None
         let adopted = ChatState.is_adopted(st.chat)
@@ -319,8 +342,10 @@ priv fn app_chat_submit(mut st: LauncherState, host: HostHandle, prompt: str, no
 }
 
 /// Stop a live turn on the server and finalize it locally, so its late deltas never fold into the next one.
-priv fn app_chat_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
-    if ChatState.is_live(st.chat) {
+priv fn app_chat_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if st.chat.backend is AiBackend.T3Code {
+        app_t3_stop(mut st, host, now_ns)
+    } else if ChatState.is_live(st.chat) {
         let sid = ChatState.session_id(st.chat)
         app_oc_interrupt(mut st, host, sid)
         if ChatState.is_adopted(st.chat) {
@@ -332,7 +357,17 @@ priv fn app_chat_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) need
     }
 }
 
-priv fn app_chat_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+/// Return on an empty composer has something to do: a failed question, or a finished T3 Code answer nobody read.
+priv fn app_chat_can_retry(st: LauncherState) -> bool {
+    if st.chat.turns.len() == 0 || ChatState.is_live(st.chat) { return false }
+    st.chat.phase is ChatPhase.Failed || (st.chat.backend is AiBackend.T3Code && t3_net_fate(st.live.http.t3, ChatState.session_id(st.chat)) == .Some(T3Fate.Unread))
+}
+
+priv fn app_chat_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if st.chat.backend is AiBackend.T3Code {
+        app_t3_retry(mut st, host, now_ns)
+        return ()
+    }
     if ChatState.retry_last_turn(mut st.chat, now_ns) is .Some(prompt) {
         ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
         let sid = ChatState.session_id(st.chat)
@@ -391,12 +426,8 @@ priv fn app_chat_finish_graduate(mut st: LauncherState, host: HostHandle, sid: s
     if ChatState.session_id(st.chat) == sid {
         let next_gen: u64 = st.chat.gen + 1
         app_save_chat_gen(st, next_gen)
-        st.chat = app_chat_reset_state(st, next_gen)
-        app_set_query_plain(mut st, "")
-        st.input.query_w = 0.0
-        st.input.query_caret_x = 0.0
-        st.input.query_sel_x0 = 0.0
-        st.input.query_sel_x1 = 0.0
+        app_chat_start_over(mut st, next_gen)
+        app_chat_clear_composer(mut st)
         st.panel.reset_to_root_on_show = true
         app_hide(mut st, host)
     }
@@ -404,7 +435,11 @@ priv fn app_chat_finish_graduate(mut st: LauncherState, host: HostHandle, sid: s
 
 priv fn app_chat_graduate(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
-    if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, 0) }
+    if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, now_ns) }
+    if st.chat.backend is AiBackend.T3Code {
+        app_t3_handoff(mut st, host, now_ns)
+        return ()
+    }
     let sid: str = ChatState.session_id(st.chat)
     if ChatState.is_adopted(st.chat) {
         if st.is_live() {
@@ -416,12 +451,8 @@ priv fn app_chat_graduate(mut st: LauncherState, host: HostHandle) needs { AppSe
                 return ()
             }
         }
-        st.chat = app_chat_reset_state(st, st.chat.gen)
-        app_set_query_plain(mut st, "")
-        st.input.query_w = 0.0
-        st.input.query_caret_x = 0.0
-        st.input.query_sel_x0 = 0.0
-        st.input.query_sel_x1 = 0.0
+        app_chat_start_over(mut st, st.chat.gen)
+        app_chat_clear_composer(mut st)
         st.panel.reset_to_root_on_show = true
         app_hide(mut st, host)
         return ()
@@ -457,6 +488,7 @@ priv fn app_chat_graduate(mut st: LauncherState, host: HostHandle) needs { AppSe
 /// Primary Return action on an empty Chat when OpenCode needs setup or isn't running.
 priv fn app_chat_setup_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
     if st.chat.turns.len() > 0 || ChatState.is_adopted(st.chat) { return false }
+    if st.chat.backend is AiBackend.T3Code { return app_ai_t3_setup_action(mut st, now_ns) }
     match st.chat.server.conn {
         OcConnState.OfflineInstalled => {
             st.live.http.oc_pending_start = true
@@ -497,7 +529,8 @@ priv fn app_reply_oc_permission(
     approve: bool,
     now_ns: u64,
 ) needs { Http } {
-    if sid.len() == 0 { return () }
+    // T3 Code approvals are answered in T3 Code.
+    if sid.len() == 0 || (st.chat.backend is AiBackend.T3Code && ChatState.session_id(st.chat) == sid) { return () }
     let sess_pid = oc_sessions_perm_id_for(st.live.oc_sessions, sid)
     let req_id = if sess_pid.len() > 0 {
         sess_pid
@@ -520,27 +553,16 @@ priv fn app_reply_oc_permission(
 
 priv fn app_chat_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
-    let adopted = ChatState.is_adopted(st.chat)
     let gen: u64 = st.chat.gen
-    if !adopted {
-        app_chat_stop(mut st, host, now_ns)
-        if st.chat.turns.len() > 0 || st.chat.session_created {
-            let old_sid = ChatState.session_id(st.chat)
-            app_oc_delete(mut st, host, old_sid)
-            if st.chat.run_sid.len() == 0 {
-                gen = gen + 1
-                app_save_chat_gen(st, gen)
-            }
-        }
+    let rolling = st.chat.run_sid.len() == 0
+    if !ChatState.is_adopted(st.chat) && app_chat_leave_session(mut st, host, now_ns) && rolling {
+        gen = gen + 1
+        app_save_chat_gen(st, gen)
     }
     let ctx = st.chat.ctx.clone()
-    st.chat = app_chat_reset_state(st, gen)
-    st.chat.ctx = ctx
-    app_set_query_plain(mut st, "")
-    st.input.query_w = 0.0
-    st.input.query_caret_x = 0.0
-    st.input.query_sel_x0 = 0.0
-    st.input.query_sel_x1 = 0.0
+    app_chat_start_over(mut st, gen)
+    if st.chat.backend is AiBackend.OpenCode || ctx.from_clipboard { st.chat.ctx = ctx }
+    app_chat_clear_composer(mut st)
     app_set_toast(mut st, "New thread", now_ns)
 }
 
@@ -556,7 +578,9 @@ priv fn app_chat_is_empty(st: LauncherState) -> bool {
 
 priv fn app_chat_check_idle_reset(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     let visibly_open: bool = st.visible && (st.mode is ViewMode.Chat)
-    if (st.chat.session_created || app_ai_result_open(st)) && !ChatState.is_live(st.chat) && !visibly_open && st.chat.last_activity_ns > 0
+    // Text that never went out exists only here.
+    let waiting = app_t3_unsent_text(st, st.chat).len() > 0
+    if (st.chat.session_created || app_ai_result_open(st)) && !ChatState.is_live(st.chat) && !waiting && !visibly_open && st.chat.last_activity_ns > 0
         && now_ns > st.chat.last_activity_ns + CHAT_IDLE_RESET_NS {
         if app_ai_result_open(st) {
             app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
@@ -566,15 +590,16 @@ priv fn app_chat_check_idle_reset(mut st: LauncherState, host: HostHandle, now_n
         let gen: u64 = st.chat.gen
         if !ChatState.is_adopted(st.chat) {
             let old_sid = ChatState.session_id(st.chat)
-            app_oc_delete(mut st, host, old_sid)
+            let backend = st.chat.backend
+            app_ai_drop_session(mut st, host, backend, old_sid, now_ns)
             if st.chat.run_sid.len() == 0 {
                 gen = gen + 1
                 app_save_chat_gen(st, gen)
             }
         }
         let ctx = st.chat.ctx.clone()
-        st.chat = app_chat_reset_state(st, gen)
-        st.chat.ctx = ctx
+        app_chat_start_over(mut st, gen)
+        if st.chat.backend is AiBackend.OpenCode { st.chat.ctx = ctx }
         if st.mode is ViewMode.Chat {
             st.panel.reset_to_root_on_show = true
             st.dirty = true
@@ -597,7 +622,7 @@ priv fn app_exec_chat_action(mut st: LauncherState, host: HostHandle, act_kind: 
                 st.dirty = true
             }
         }
-        RowActionKind.ChatNewThread => app_chat_new_thread(mut st, host, now_ns)
+        RowActionKind.ChatNewThread => app_t3_new_thread(mut st, host, now_ns)
         RowActionKind.AiContinueInChat => app_ai_continue_in_chat(mut st, host, now_ns)
         RowActionKind.OcApprovePermission | RowActionKind.OcDenyPermission => {
             let sid = ChatState.session_id(st.chat)

@@ -12,6 +12,8 @@ pub struct ToastFeedback {
     pub generation: u64 = 0
     pub phase: ToastPhase = .Plain
     pub announce: bool = false
+    /// Since when a frame has really shown this toast. 0 while it hasn't, and again for every new toast.
+    pub drawn_ns: u64 = 0
 }
 
 priv fn app_clear_toast(mut st: LauncherState) {

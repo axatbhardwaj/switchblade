@@ -1,0 +1,221 @@
+/// Every access T3 Code gives out ends up in one of three places: stored, revoked, or in a message that says where
+/// to look. Whatever fails while signing in or signing in again, and whenever Switchblade quits. Synthetic data only.
+namespace switchblade
+
+/// Lets writes to files named like `name` fail from the n-th one on, for a while.
+shareable service T3FailControl {
+    fn arm(name: str, from: u64, count: u64)
+    fn fails(path: str) -> bool
+    fn writes() -> u64
+}
+
+struct T3Fail {
+    name: str = ""
+    from: u64 = 0
+    count: u64 = 0
+    writes: u64 = 0
+}
+
+priv layer T3FailStore(): T3FailControl {
+    let state: std.sync.Shared<std.sync.Mutex<T3Fail>> = std.sync.Shared.new_mutex<T3Fail>(T3Fail {})
+    fn arm(name: str, from: u64, count: u64) { std.sync.Shared.with_mutex<T3Fail, ()>(state, { mut s: T3Fail => s = T3Fail { name: name.clone(), from, count } }) }
+    fn fails(path: str) -> bool {
+        let out = false
+        std.sync.Shared.with_mutex<T3Fail, ()>(state, { mut s: T3Fail =>
+            if path.ends_with(s.name) {
+                out = s.writes >= s.from && s.writes < s.from + s.count
+                s.writes = s.writes + 1
+            }
+        })
+        out
+    }
+    fn writes() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<T3Fail, ()>(state, { mut s: T3Fail => out = s.writes })
+        out
+    }
+}
+
+priv layer StoreFailing: Store needs { T3FailControl, std.sys.Fs, switchblade_host.DesktopHost } {
+    fn write_config(home: str, name: str, text: str) -> bool {
+        let target = host_resolve_config_target(home, name) ?? return false
+        !T3FailControl.fails(target) && store_write_private_live(target, text)
+    }
+    fn read_config(home: str, name: str) -> ConfigRead { host_read_config(home, name) }
+    fn read_private(path: str) -> str { if store_read_private_checked(path) is ConfigRead.Text { text } { text } else { "" } }
+    fn read_private_checked(path: str) -> ConfigRead { store_read_private_checked(path) }
+    fn write_private(path: str, text: str) -> bool { !T3FailControl.fails(path) && store_write_private_live(path, text) }
+    fn unlink(path: str) { if !T3FailControl.fails(path) { let _ = switchblade_host.DesktopHost.unlink_file(std.bytes.of_str(path).view_of()) } }
+}
+
+/// Sign in, for the first time or again, while writes fail from the `n`-th on. Then quit, with or without a
+/// Disconnect before it, and start once more with a healthy disk. False when there were fewer writes.
+priv fn t3a_story(tmp: str, again: bool, only: str, n: u64, count: u64, answer: u16, leave: bool, mut broken: Vec<str>) -> bool needs { AppServices, HttpSimControl, T3OAuthSimControl, T3FailControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    HttpSimControl.reset()
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    T3FailControl.arm("", 0, 0)
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let home = resolve_store_home("/synthetic", tmp)
+    if again {
+        let _ = t3w_home(tmp)
+        assert t3_write_file(home, T3_LEDGER_FILE, "")
+        t3w_settings_on(home)
+    }
+    let st = t3w_open(home, false)
+    // Signed out for whatever reason. The old access may still be good, for example after the clock was wrong.
+    if again { st.live.http.t3.conn = T3Conn.AuthRequired }
+    app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+    t3w_tick(mut st, 0)
+    t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}")
+    T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "" })
+    t3w_tick(mut st, 0)
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    T3FailControl.arm(only, n, count)
+    t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-new"))
+    let told = st.overlay.toast.clone()
+    let name = "${if again { "again" } else { "first" }} / write $n$only${if count > 1 { " and on" } else { "" }} / $answer${if leave { " / disconnect" } else { "" }}"
+    let stored = t3h_file_has(home, T3_GRANT_FILE, "token-new")
+    if told.contains("Connected to T3 Code") && !stored { broken.push("$name: says connected without a stored sign-in") }
+    if st.live.http.t3.conn is T3Conn.Ready && !stored { broken.push("$name: goes on with a sign-in that ends at the next quit") }
+    if !stored && !(st.live.http.t3.conn is T3Conn.Ready) && !told.contains("stor") && !told.contains("Sharing & access") { broken.push("$name: fails without a reason: $told") }
+    if leave { app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now()) }
+    // 0: Switchblade quits before anything more is answered.
+    for i in 0..(if answer == 0 { 0u64 } else { 3 }) {
+        t3w_tick(mut st, i * 100)
+        told = "$told ${st.overlay.toast}"
+        t3h_auth_reply(mut st, mut vs, host, "/revoke", answer, "")
+        told = "$told ${st.overlay.toast}"
+    }
+    let enough = T3FailControl.writes() > n
+    app_t3_shutdown(mut st, host)
+    T3FailControl.arm("", 0, 0)
+    for token in ["token-new", "synthetic-token"] {
+        if token == "synthetic-token" && !again { continue }
+        let kept = t3h_file_has(home, T3_GRANT_FILE, token) || t3h_file_has(home, T3_REVOKE_FILE, token)
+        let revoked = answer == 200 && t3l_revoked(token)
+        // With the server there, telling the user isn't enough.
+        if !kept && !revoked && (answer == 200 || !told.contains("Sharing & access")) { broken.push("$name: $token is valid and nobody knows") }
+    }
+    // The next start clears up whatever was left, and at most the newest access stays.
+    if again && !stored && !leave && (t3l_revoked("synthetic-token") || !t3h_file_has(home, T3_GRANT_FILE, "synthetic-token")) { broken.push("$name: a failed new sign-in cost the old one") }
+    let next = t3w_open(home, false)
+    for i in 0..3u64 {
+        t3w_tick(mut next, i * 100)
+        t3h_auth_reply(mut next, mut vs, host, "/revoke", 200, "")
+    }
+    if again && stored && !leave && !t3l_revoked("synthetic-token") { broken.push("$name: the access that was replaced stays valid") }
+    if again && !stored && !leave && t3l_revoked("synthetic-token") { broken.push("$name: the next start revoked the sign-in that was kept") }
+    if t3h_file_has(home, T3_REVOKE_FILE, "token") { broken.push("$name: a revoke never gets done") }
+    if stored && !leave && t3l_revoked("token-new") && app_t3_on(next) { broken.push("$name: the new sign-in was revoked") }
+    // A Disconnect that couldn't be saved said so.
+    if app_t3_on(next) && !next.live.http.t3.grant.is_set() && !told.contains("after a restart") { broken.push("$name: T3 Code is on without a sign-in") }
+    app_t3_shutdown(mut next, host)
+    enough
+}
+
+/// T3 Code issues an access, but its answer never arrives before Switchblade quits.
+priv fn t3a_cut_story(tmp: str, again: bool, act: str, only: str, broken_disk: bool, mut bad: Vec<str>) needs { AppServices, HttpSimControl, T3OAuthSimControl, T3FailControl, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    HttpSimControl.reset()
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    T3FailControl.arm("", 0, 0)
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let home = resolve_store_home("/synthetic", tmp)
+    if again {
+        let _ = t3w_home(tmp)
+        assert t3_write_file(home, T3_LEDGER_FILE, "")
+        t3w_settings_on(home)
+    }
+    let st = t3w_open(home, false)
+    if again { st.live.http.t3.conn = T3Conn.AuthRequired }
+    app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+    t3w_tick(mut st, 0)
+    t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-new\"}")
+    T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code", iss: "" })
+    if broken_disk { T3FailControl.arm(only, 0, 100) }
+    t3w_tick(mut st, 0)
+    T3OAuthSimControl.set_callback(T3Callback.Pending)
+    let issued = HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/token") })
+    let name = "${if again { "again" } else { "first" }} / $act${if broken_disk { " / full disk" } else { "" }}"
+    if act == "disconnect" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now()) }
+    if act == "connect again" { app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now()) }
+    t3w_tick(mut st, 0)
+    if act == "answered" { t3h_auth_reply(mut st, mut vs, host, "/token", 200, t3h_token("token-new")) }
+    if act == "refused" { t3h_auth_reply(mut st, mut vs, host, "/token", 400, "{\"error\":\"invalid_grant\"}") }
+    if act == "one of two answered" {
+        // The first sign-in is given up for a second one. Only the first gets its answer.
+        app_run_system_action(mut st, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+        t3w_tick(mut st, 0)
+        t3h_auth_reply(mut st, mut vs, host, "/register", 201, "{\"client_id\":\"client-newer\"}")
+        T3OAuthSimControl.set_callback(T3Callback.Code { code: "synthetic-code-2", iss: "" })
+        t3w_tick(mut st, 0)
+        T3OAuthSimControl.set_callback(T3Callback.Pending)
+        for r in HttpSimControl.requests() { if r.url.ends_with("/token") {
+            HttpSimControl.push_event(sim_http_resp(r.req_id, 400, "{}", 0), false)
+            break ()
+        } }
+        app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+        t3w_tick(mut st, 0)
+    }
+    let told = st.overlay.toast.contains("Sharing & access")
+    app_t3_shutdown(mut st, host)
+    T3FailControl.arm("", 0, 0)
+    let next = t3w_open(home, false)
+    t3w_tick(mut next, 0)
+    let told_next = next.overlay.toast.contains("Sharing & access")
+    app_t3_shutdown(mut next, host)
+    let open = issued && act != "answered" && act != "refused"
+    if open && !told && !told_next { bad.push("$name: an access may exist and nobody says so") }
+    if !open && told_next { bad.push("$name: warns about an access that doesn't exist") }
+    if !issued && !broken_disk { bad.push("$name: the code was never exchanged") }
+    // Said until it was seen, and never again after that.
+    let unseen = t3w_open(home, false)
+    t3w_tick(mut unseen, 0)
+    if unseen.overlay.toast.contains("Sharing & access") != open { bad.push("$name: a quit before it was seen changes what is said") }
+    for ms in [0u64, 5_100] { t3w_frame(mut unseen, mut vs, ms) }
+    app_t3_shutdown(mut unseen, host)
+    let third = t3w_open(home, false)
+    t3w_tick(mut third, 0)
+    if third.overlay.toast.contains("Sharing & access") { bad.push("$name: says it again at every start") }
+    app_t3_shutdown(mut third, host)
+}
+
+test "an access whose answer never arrived is remembered across a quit" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive, T3FailStore } {
+            let broken: Vec<str> = []
+            provide { StoreFailing } {
+                for again in [false, true] { for act in ["nothing", "disconnect", "connect again", "answered", "refused", "one of two answered"] { for full in [false, true] {
+                    let tmp = std.os.temp_dir("/tmp", "sb_t3_cut")?
+                    let tmp_cleanup = tmp.clone()
+                    defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                    t3a_cut_story(tmp, again, act, T3_REVOKE_FILE, full, mut broken)
+                } } }
+            }
+            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
+            assert broken.len() == 0
+        }
+    }
+}
+
+test "every access T3 Code gives out is stored, revoked or told about, whatever fails while signing in" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive, T3FailStore } {
+            let broken: Vec<str> = []
+            let ran: u64 = 0
+            provide { StoreFailing } {
+                for again in [false, true] { for count in [1u64, 100] { for answer in [200u16, 503, 0] { for leave in [false, true] { for only in ["", T3_REVOKE_FILE] { for n in 0..20u64 {
+                    let tmp = std.os.temp_dir("/tmp", "sb_t3_access")?
+                    let tmp_cleanup = tmp.clone()
+                    defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                    ran = ran + 1
+                    if !t3a_story(tmp, again, only, n, count, answer, leave, mut broken) { break () }
+                } } } } } }
+            }
+            if broken.len() > 0 { let _ = std.os.eprint("${broken.len()} broken rules in $ran stories\n") ?? () }
+            for b in broken { let _ = std.os.eprint("  $b\n") ?? () }
+            assert broken.len() == 0 && ran > 100
+        }
+    }
+}

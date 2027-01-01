@@ -1,0 +1,123 @@
+/// Who may touch T3 Code's private state: one launcher at a time, in a folder that is really private.
+/// Real files in a temporary folder, simulated requests, synthetic data only.
+namespace switchblade
+
+/// A launcher that was connected before, with one confirmed run on its list.
+priv fn t3w_home(tmp: str) -> str needs { std.sys.Fs, Store } {
+    let home = resolve_store_home("/synthetic", tmp)
+    assert t3_prepare_dir(home) && t3_write_file(home, T3_GRANT_FILE, t3_grant_encode(t3t_grant()))
+    let row = T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Active, request_id: "sb-1", thread_id: "thread-a", run_id: "run-1", link: T3T_LINK, created_s: 1_800_000_000, runs: 1 }
+    assert t3_write_file(home, T3_LEDGER_FILE, t3_ledger_encode([row]))
+    home
+}
+
+priv fn t3w_start(home: str) -> LauncherState needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let st = test_launcher(ViewMode.Chat, false)
+    st.home = home.clone()
+    st.platform = Platform.Linux
+    st.visible = true
+    st.overrides.t3_enabled = true
+    assert save_t3_lines(home, st.overrides)
+    app_t3_init(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
+    app_t3_tick(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
+    st
+}
+
+test "a second launcher leaves the first one's runs and files alone, and takes over once it is gone" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_two")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = t3w_home(tmp)
+            let first = t3w_start(home)
+            assert t3t_bodies().len() == 1 && first.live.http.t3.rows.len() == 1
+            let before = t3_read_file(home, T3_LEDGER_FILE)
+            HttpSimControl.reset()
+            let second = t3w_start(home)
+            assert t3t_bodies().len() == 0 && second.live.http.t3.rows.len() == 0 && !second.live.http.t3.grant.is_set()
+            app_chat_submit(mut second, host, "Why?", std.sys.Clock.now())
+            app_t3_tick(mut second, host, std.sys.Clock.now())
+            assert t3t_bodies().len() == 0 && second.chat.phase == ChatPhase.Failed && second.chat.error_msg.contains("another Switchblade")
+            for action in [SystemAction.T3Connect, SystemAction.T3Disconnect] {
+                app_run_system_action(mut second, mut vs, host, action, std.sys.Clock.now())
+                app_t3_tick(mut second, host, std.sys.Clock.now())
+                assert t3t_bodies().len() == 0 && second.overlay.toast.contains("another Switchblade") && second.overrides.t3_enabled
+            }
+            assert before is ConfigRead.Text { text: was } && t3_read_file(home, T3_LEDGER_FILE) is ConfigRead.Text { text: now } && was == now
+            assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Text { .. }
+            // The first launcher quits. Asking again takes over, and its run is cleaned up.
+            app_t3_shutdown(mut first, host)
+            app_handle_key(mut second, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            app_t3_tick(mut second, host, std.sys.Clock.now())
+            assert second.live.http.t3.grant.is_set() && second.live.http.t3.rows.len() >= 1 && t3t_bodies().len() > 0
+            app_t3_shutdown(mut second, host)
+        }
+    }
+}
+
+test "a start checks the private folder like Connect does" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            for change in ["open to others", "a link"] {
+                HttpSimControl.reset()
+                let tmp = std.os.temp_dir("/tmp", "sb_t3_dir")?
+                let tmp_cleanup = tmp.clone()
+                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                let home = t3w_home(tmp)
+                let dir = t3_config_dir(home)
+                if change == "a link" {
+                    std.sys.Fs.rename(dir, "$dir-moved")?
+                    std.sys.Fs.symlink("$dir-moved", dir)?
+                } else {
+                    let fd = std.sys.Fs.open(dir, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.set_file_mode(fd, 493)?
+                }
+                let st = t3w_start(home)
+                if change == "a link" {
+                    assert t3t_bodies().len() == 0 && !st.live.http.t3.grant.is_set()
+                    app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+                    assert st.chat.phase == ChatPhase.Failed && st.chat.error_msg.contains("private")
+                } else { assert st.live.http.t3.grant.is_set() && (std.sys.Fs.lstat(dir)?.mode & 0o777) == 0o700 }
+                app_t3_shutdown(mut st, host)
+            }
+        }
+    }
+}
+
+test "programs Switchblade starts don't inherit the lock" {
+    if !(Platform.detect() is Platform.Linux) { return () }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_exec")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let st = t3w_start(t3w_home(tmp))
+            assert st.live.t3.dir >= 0
+            // The kernel lists open flags in octal. `02000000` closes the file when another program starts.
+            let info = std.sys.Fs.read_text("/proc/self/fdinfo/${st.live.t3.dir}")?
+            let flags = for line in std.text.split(info, "\n") { if line.starts_with("flags:") { break std.text.trim(line[6..line.len()]) } } else { "" }
+            assert flags.len() >= 7 && ((flags.byte(flags.len() - 7) - '0') & 2) != 0
+            app_t3_shutdown(mut st, HostHandle { raw: 0 })
+            assert st.live.t3.dir < 0
+        }
+    }
+}
+
+test "a file that took the config folder's place keeps its mode" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.os.temp_dir("/tmp", "sb_t3_file")?
+        let tmp_cleanup = tmp.clone()
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+        let home = resolve_store_home("/synthetic", tmp)
+        let path = t3_config_dir(home)
+        let _ = try std.sys.Fs.remove_tree(path)
+        std.sys.Fs.write(path, std.bytes.of_str("not a folder"))?
+        let before = std.sys.Fs.lstat(path)?.mode
+        assert (try t3_hold_dir(home)) is .Err && std.sys.Fs.lstat(path)?.mode == before
+    }
+}

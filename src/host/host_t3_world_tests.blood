@@ -1,0 +1,294 @@
+/// When the world around Switchblade misbehaves: folders and locks, other launchers, settings saved behind its
+/// back, requests that never leave, tokens nobody hears about. Real files in temporary folders, simulated
+/// requests, synthetic data only.
+namespace switchblade
+
+priv fn t3w_open(home: str, on: bool) -> LauncherState needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let st = test_launcher(ViewMode.Chat, false)
+    st.home = home.clone()
+    st.platform = Platform.Linux
+    st.visible = true
+    st.overrides = load_override_store(home)
+    if on {
+        st.overrides.t3_enabled = true
+        assert save_t3_lines(home, st.overrides)
+    }
+    app_t3_init(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
+    st
+}
+
+priv fn t3w_tick(mut st: LauncherState, after_ms: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } { app_t3_tick(mut st, HostHandle { raw: 0 }, std.sys.Clock.now() + after_ms * 1_000_000) }
+
+/// One frame as the launcher does it: tick, then draw when the panel is open.
+priv fn t3w_frame(mut st: LauncherState, mut vs: LauncherViewState, after_ms: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now() + after_ms * 1_000_000
+    app_t3_tick(mut st, HostHandle { raw: 0 }, now)
+    if !st.visible { return () }
+    render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: true, platform: st.platform }, 1764590400, now)
+    app_t3_note_drawn(mut st, vs, now)
+}
+
+priv fn t3w_on_disk(home: str) -> OverrideStore needs { std.sys.Fs } { load_override_store(home) }
+
+/// Save settings that say T3 Code is on, the way Connect does.
+priv fn t3w_settings_on(home: str) needs { AppServices } {
+    let ov = OverrideStore.new()
+    ov.t3_enabled = true
+    ov.t3_model = "codex/example-codex#high"
+    assert host_write_config_text(home, "overrides.tsv", OverrideStore.encode_tsv(ov))
+}
+
+test "Disconnect tells the truth when the private folder can't be used" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_truth")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let home = t3w_home(tmp)
+            t3w_settings_on(home)
+            let dir = t3_config_dir(home)
+            std.sys.Fs.rename(dir, "$dir-moved")?
+            std.sys.Fs.symlink("$dir-moved", dir)?
+            let st = t3w_open(home, false)
+            app_run_system_action(mut st, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            t3w_tick(mut st, 0)
+            assert !st.overlay.toast.contains("another Switchblade") && st.overlay.toast.contains("Sharing & access") && st.overlay.toast.contains("still be going")
+            assert !st.overrides.t3_enabled && !t3w_on_disk(home).t3_enabled && !(st.chat.backend is AiBackend.T3Code)
+            assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Text { .. } && t3t_bodies().len() == 0
+            app_t3_shutdown(mut st, host)
+            // Once the folder is right again, the next start revokes what was left.
+            std.sys.Fs.remove(dir)?
+            std.sys.Fs.rename("$dir-moved", dir)?
+            let next = t3w_open(home, false)
+            t3w_tick(mut next, 0)
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("token=synthetic-token") })
+            app_t3_shutdown(mut next, host)
+        }
+    }
+}
+
+test "cancelling a Connect that never began touches nobody's sign-in" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_cancel")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = resolve_store_home("/synthetic", tmp)
+            // The second launcher starts before anything exists, then the first one connects.
+            let second = t3w_open(home, false)
+            let _ = t3w_home(tmp)
+            t3w_settings_on(home)
+            let first = t3w_open(home, false)
+            app_run_system_action(mut second, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+            app_run_system_action(mut second, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            t3w_tick(mut second, 0)
+            assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Text { .. } && t3w_on_disk(home).t3_enabled
+            // The same after the first one quit, when nothing but the request itself is left to cancel.
+            app_t3_shutdown(mut first, host)
+            app_run_system_action(mut second, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+            app_run_system_action(mut second, mut vs, host, SystemAction.T3Disconnect, std.sys.Clock.now())
+            t3w_tick(mut second, 0)
+            assert t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Text { .. } && t3w_on_disk(home).t3_enabled
+            assert !(second.live.http.t3.conn is T3Conn.Disconnecting)
+            app_t3_shutdown(mut second, host)
+        }
+    }
+}
+
+test "settings saved by a launcher that doesn't own T3 Code leave its lines alone, and taking over reads them" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, T3OAuthSimStore, T3OAuth.Sim, PluginEntropyLive } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_stale")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = resolve_store_home("/synthetic", tmp)
+            let second = t3w_open(home, false)
+            let _ = t3w_home(tmp)
+            t3w_settings_on(home)
+            let first = t3w_open(home, false)
+            // An unrelated change in the second launcher.
+            second.overrides.screen_share_private = !second.overrides.screen_share_private
+            save_override_store(home, second.overrides)
+            assert t3w_on_disk(home).t3_enabled && t3w_on_disk(home).t3_model == "codex/example-codex#high" && t3w_on_disk(home).screen_share_private == second.overrides.screen_share_private
+            app_t3_shutdown(mut first, host)
+            // Connect in the second one finds a good sign-in, so it uses that instead of starting another.
+            HttpSimControl.reset()
+            app_run_system_action(mut second, mut vs, host, SystemAction.T3Connect, std.sys.Clock.now())
+            t3w_tick(mut second, 0)
+            assert second.overrides.t3_enabled && second.overrides.t3_model == "codex/example-codex#high" && second.live.http.t3.conn == T3Conn.Ready
+            assert !HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.url.ends_with("/register") || r.url.ends_with("/revoke") })
+            app_t3_shutdown(mut second, host)
+        }
+    }
+}
+
+test "a launcher with T3 Code off still takes over a revoke that is waiting" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let tmp = std.os.temp_dir("/tmp", "sb_t3_left")?
+            let tmp_cleanup = tmp.clone()
+            defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+            let host = HostHandle { raw: 0 }
+            let home = resolve_store_home("/synthetic", tmp)
+            assert t3_prepare_dir(home) && t3_write_file(home, T3_REVOKE_FILE, t3_revokes_encode([T3Revoke { client_id: "client-old", access_token: "token-old" }], false))
+            let first = t3w_open(home, false)
+            let second = t3w_open(home, false)
+            app_t3_shutdown(mut first, host)
+            HttpSimControl.reset()
+            t3w_tick(mut second, 6_000)
+            t3w_tick(mut second, 6_100)
+            assert t3t_bodies().any(|b: str| -> bool { b.contains("token=token-old") })
+            app_t3_shutdown(mut second, host)
+        }
+    }
+}
+
+test "a folder replaced while running ends ownership" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            for change in ["folder", "gone", "link"] {
+                HttpSimControl.reset()
+                let tmp = std.os.temp_dir("/tmp", "sb_t3_swap")?
+                let tmp_cleanup = tmp.clone()
+                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                let home = t3w_home(tmp)
+                let st = t3w_open(home, true)
+                let dir = t3_config_dir(home)
+                if change == "gone" { std.sys.Fs.remove_tree(dir)? } else {
+                    std.sys.Fs.rename(dir, "$dir-moved")?
+                    if change == "folder" { std.sys.Fs.make_dir_all(dir)? } else { std.sys.Fs.symlink("$dir-moved", dir)? }
+                }
+                t3w_tick(mut st, 2_000)
+                HttpSimControl.reset()
+                app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+                t3w_tick(mut st, 4_000)
+                assert t3t_bodies().len() == 0 && st.chat.error_msg.contains("Restart Switchblade")
+                if change == "folder" { assert t3_read_file(home, T3_LEDGER_FILE) is ConfigRead.Missing && t3_read_file(home, T3_GRANT_FILE) is ConfigRead.Missing }
+                app_t3_shutdown(mut st, host)
+            }
+        }
+    }
+}
+
+test "a question typed after a long idle is checked against the folder before anything is written or sent" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, HttpSimStore, Http.Sim, OneEventPanel(ui.HostEvent { kind: 7, a: KEY_RETURN.to_i32(), ..host_event_zero() }) } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            for swapped in [false, true] {
+                HttpSimControl.reset()
+                let tmp = std.os.temp_dir("/tmp", "sb_t3_idle")?
+                let tmp_cleanup = tmp.clone()
+                defer { let _ = try std.sys.Fs.remove_tree(tmp_cleanup) }
+                let home = t3w_home(tmp)
+                let st = t3w_open(home, true)
+                let dir = t3_config_dir(home)
+                if swapped {
+                    std.sys.Fs.rename(dir, "$dir-moved")?
+                    std.sys.Fs.make_dir_all(dir)?
+                }
+                // Connected and ready to send. Nothing ran since, however long that was.
+                let ready = t3t_ready()
+                st.live.http.t3.session = ready.session.clone()
+                st.live.http.t3.catalog = ready.catalog.clone()
+                st.live.http.t3.last_ok_ns = std.sys.Clock.now()
+                st.live.t3.claim_due_ns = 1
+                st.live.t3.anchor.s = 1_000
+                st.query = "Why?"
+                app_pump_frame(host, mut st, mut vs, 0, mut events, mut clip)
+                if swapped {
+                    assert t3t_bodies().len() == 0 && st.chat.error_msg.contains("Restart Switchblade") && t3_read_file(home, T3_LEDGER_FILE) is ConfigRead.Missing
+                } else {
+                    // The thread list gets today's time, not the one from before the idle.
+                    assert t3h_asked("Why?") == 1 && st.live.http.t3.rows.any(|x: T3Row| -> bool { x.request_id.len() > 0 && x.created_s > 1_700_000_000 && x.created_s != 1_800_000_000 })
+                }
+                app_t3_shutdown(mut st, host)
+            }
+        }
+    }
+}
+
+test "a revoke that is neither stored nor confirmed is said once" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, StoreReadOnly } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = t3t_launcher(ViewMode.Root)
+            let effs: Vec<T3Effect> = []
+            t3_revoke_issued(mut st.live.http.t3, "client-late", json_parse("{\"access_token\":\"token-late\"}") ?? std.json.Value.Null, mut effs)
+            app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, std.sys.Clock.now()))
+            t3t_raw_reply(mut st, mut vs, host, "token=token-late", 503, "")
+            assert st.overlay.toast.contains("Sharing & access")
+            t3w_frame(mut st, mut vs, 0)
+            t3w_frame(mut st, mut vs, 5_100)
+            app_clear_toast(mut st)
+            t3w_tick(mut st, 61_000)
+            t3t_raw_reply(mut st, mut vs, host, "token=token-late", 503, "")
+            assert st.overlay.toast == ""
+        }
+    }
+}
+
+test "holding Return never confirms a question that may have run" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+            t3t_reply(mut st, mut vs, host, "t3_thread_wait", t3t_status("run-7", "running"))
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            for _ in 0..20 { app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_REPEAT, now) }
+            assert t3h_asked("Why?") == 1
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now)
+            assert t3h_asked("Why?") == 2
+        }
+    }
+}
+
+test "a full request pool only delays T3 Code, whatever it was about to send" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for blocked in ["model list", "session", "wait"] {
+                HttpSimControl.reset()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                HttpSimControl.set_reject_sends(true)
+                if blocked == "model list" { st.live.t3.probe = true } else if blocked == "session" { t3t_raw_reply(mut st, mut vs, host, "t3_thread_wait", 404, "{}") } else { t3t_reply(mut st, mut vs, host, "t3_thread_wait", T3T_SLICE) }
+                for i in 0..20u64 { app_t3_tick(mut st, host, now + i * 500_000_000) }
+                assert ChatState.is_live(st.chat) && st.live.http.t3.conn == T3Conn.Ready && st.live.http.t3.rows[0].kind == T3RowKind.Active && st.live.http.t3.rows[0].sid.len() > 0
+                HttpSimControl.set_reject_sends(false)
+                let before = t3t_bodies().len()
+                for i in 20..24u64 { app_t3_tick(mut st, host, now + i * 500_000_000) }
+                if blocked == "session" { assert t3t_bodies().len() > before && t3t_bodies()[before].contains("\"initialize\"") }
+                if blocked == "wait" { assert t3t_bodies().len() > before && t3t_bodies()[before].contains("t3_thread_") }
+                assert t3h_asked("Why?") == 1
+            }
+            // A question that can't leave says so and may simply be asked again.
+            HttpSimControl.reset()
+            let st = t3t_launcher(ViewMode.Chat)
+            HttpSimControl.set_reject_sends(true)
+            app_chat_submit(mut st, host, "Why?", std.sys.Clock.now())
+            app_t3_tick(mut st, host, std.sys.Clock.now())
+            assert st.chat.phase == ChatPhase.Failed && st.chat.error_msg.contains("busy") && st.live.http.t3.rows.len() == 0
+            HttpSimControl.set_reject_sends(false)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            assert t3h_asked("Why?") == 1
+        }
+    }
+}

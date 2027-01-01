@@ -1,0 +1,70 @@
+/// T3 Code wire framing: request guards, JSON and SSE decoding, and every typed failure. Synthetic data only.
+namespace switchblade
+
+priv fn t3t_http(status: u16, body: str, meta: str) -> HttpEvent {
+    HttpEvent { kind: HttpEventKind.Response, status, req_id: 1, meta: meta.clone(), body: occ_str_bytes(body) }
+}
+
+/// A tool result the way the server frames it.
+priv fn t3t_result(id: u64, payload: str) -> HttpEvent {
+    t3t_http(200, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${jstr(payload)}}],\"structuredContent\":$payload}}", "content-type=application/json\n")
+}
+
+test "T3 requests only ever go to the local server, without redirects or proxies" {
+    let spec = t3_spec(T3_MCP_URL, "application/json", t3_mcp_headers("synthetic-token", T3Session { ready: true, id: "session-1", protocol: "2025-06-18" }), 5_000)
+    assert spec is .Some(s) && s.flags == (HTTP_NO_REDIRECT | HTTP_NO_PROXY) && s.method == "POST"
+    assert spec is .Some(s) && s.headers.any(|h: HttpHeader| -> bool { h.name == "Authorization" && h.value == "Bearer synthetic-token" })
+    assert spec is .Some(s) && s.headers.any(|h: HttpHeader| -> bool { h.name == "Mcp-Session-Id" && h.value == "session-1" })
+    assert spec is .Some(s) && s.headers.any(|h: HttpHeader| -> bool { h.name == "MCP-Protocol-Version" && h.value == "2025-06-18" })
+    for url in ["http://127.0.0.1:3774/mcp", "http://127.0.0.1:37730/mcp", "http://127.0.0.1:3773@evil.example/mcp", "https://127.0.0.1:3773/mcp", "http://localhost:3773/mcp", "http://127.0.0.1:3773"] {
+        assert t3_spec(url, "application/json", [], 5_000) is .None
+    }
+}
+
+test "a tool result decodes the same from JSON and from an event stream" {
+    let payload = "{\"threadId\":\"thread-a\",\"status\":\"running\"}"
+    assert t3_decode(t3t_result(7, payload), 7) is T3Reply.Data { value } && json_str(value, "threadId") == "thread-a"
+    let text_only = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${jstr(payload)}}]}}"
+    assert t3_decode(t3t_http(200, text_only, ""), 7) is T3Reply.Data { value } && json_str(value, "status") == "running"
+    let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\nevent: message\r\ndata: $text_only\r\n\r\n"
+    assert t3_decode(t3t_http(200, sse, "content-type=text/event-stream; charset=utf-8\n"), 7) is T3Reply.Data { value } && json_str(value, "threadId") == "thread-a"
+    // An answer to some other request is never taken as this one's.
+    assert t3_decode(t3t_result(8, payload), 7) is T3Reply.Unknown { .. }
+    assert t3_decode(t3t_http(200, sse, "content-type=text/event-stream\n"), 9) is T3Reply.Unknown { .. }
+}
+
+test "every failure shape is typed, and only a read refusal counts as refused" {
+    let tagged = "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"run_not_found\",\"message\":\"No such run\"}"
+    assert t3_decode(t3t_result(1, tagged), 1) is T3Reply.Failure { code, msg } && code == "run_not_found" && msg == "No such run"
+    let is_error = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"Bad arguments\"}]}}"
+    assert t3_decode(t3t_http(200, is_error, ""), 1) is T3Reply.Failure { code, msg } && code == "tool_error" && msg == "Bad arguments"
+    assert t3_decode(t3t_http(200, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"Internal\"}}", ""), 1) is T3Reply.Failure { code, .. } && code == "rpc_error"
+    assert t3_decode(t3t_http(400, "{\"error_description\":\"Nope\"}", ""), 1) is T3Reply.Failure { msg, .. } && msg == "Nope"
+    assert t3_decode(t3t_http(401, "{}", ""), 1) is T3Reply.Unauthorized
+    assert t3_decode(t3t_http(404, "", ""), 1) is T3Reply.SessionLost
+    assert t3_decode(t3t_http(503, "", ""), 1) is T3Reply.Unknown { .. }
+    assert t3_decode(t3t_http(200, "not json", ""), 1) is T3Reply.Unknown { .. }
+    assert t3_decode(HttpEvent { kind: HttpEventKind.Error, meta: "network_error" }, 1) is T3Reply.Unreachable
+    assert t3_decode(HttpEvent { kind: HttpEventKind.Error, meta: "timeout" }, 1) is T3Reply.Unknown { .. }
+    let cut = t3t_result(1, "{\"a\":1}")
+    cut.rflags = HTTP_RFLAG_TRUNCATED
+    assert t3_decode(cut, 1) is T3Reply.Unknown { .. }
+}
+
+test "a lost session may repeat reads and stops, never a launch or a send" {
+    for tool in ["orchestrator_capabilities", "t3_thread_wait", "t3_thread_read", "t3_thread_list", "t3_thread_interrupt"] { assert t3_tool_is_idempotent(tool) }
+    // Settling again later could undo what the user did on the thread meanwhile.
+    assert !t3_tool_is_idempotent("t3_thread_organize")
+    assert !t3_tool_is_idempotent("t3_thread_launch") && !t3_tool_is_idempotent("t3_thread_send")
+}
+
+test "ids, links and session ids must match their exact grammar" {
+    assert t3_id_ok("thread:synthetic%3Aone:ordinal:1") && !t3_id_ok("") && !t3_id_ok("a b") && !t3_id_ok("a\tb") && !t3_id_ok("a\"b")
+    assert t3_session_id_ok("session-1") && !t3_session_id_ok("a\r\nX: y") && !t3_session_id_ok("a b")
+    assert t3_link_ok("https://app.t3.codes/threads/example-env/example-thread")
+    for bad in [
+        "", "https://app.t3.codes/threads/", "http://app.t3.codes/threads/example", "https://app.t3.codes.evil.example/threads/example",
+        "https://app.t3.codes/threads/a b", "https://app.t3.codes/threads/a\"b", "https://app.t3.codes/threads/../settings", "https://app.t3.codes/threads/a?x=1", "https://app.t3.codes/threads/a\n",
+    ] { assert !t3_link_ok(bad) }
+    for tail in ["%2e%2e/settings", "a/%2E%2e%2Fsettings", "a%5cb", "a/%2e"] { assert !t3_link_ok("$T3_LINK_PREFIX$tail") }
+}

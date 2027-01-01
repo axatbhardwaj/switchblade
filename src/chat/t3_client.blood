@@ -1,0 +1,343 @@
+/// T3 Code client: the MCP session, requests, contact with the server, and replies.
+/// Pure and command-emitting like the OpenCode client: every transition returns effects for the host to run.
+/// Each conversation's own steps live in t3_client_ops.blood.
+namespace switchblade
+
+// --- Requests ---
+
+priv fn t3_new_wire(mut s: T3NetState, kind: T3WireKind) -> T3Wire {
+    let id = s.next_wire
+    s.next_wire = s.next_wire + 1
+    T3Wire { id, kind }
+}
+
+/// Post a request that doesn't use the MCP session (sign-in and revoke).
+priv fn t3_post_plain(mut s: T3NetState, kind: T3WireKind, path: str, content_type: str, body: str, mut out: Vec<T3Effect>) -> u64 {
+    let wire = t3_new_wire(mut s, kind)
+    wire.sent = true
+    let id = wire.id
+    if t3_spec("$T3_ORIGIN$path", content_type, [HttpHeader { name: "Accept", value: "application/json" }], T3_CALL_TIMEOUT_MS) is .Some(spec) {
+        out.push(T3Effect.Send { wire_id: id, spec, body: body.clone(), guarded: false })
+        s.wires.push(wire)
+    }
+    id
+}
+
+priv fn t3_post_mcp(s: T3NetState, wire: T3Wire, body: str, mut out: Vec<T3Effect>) {
+    // The server holds a wait open for its slice, so give the transport room beyond it.
+    if t3_spec(T3_MCP_URL, "application/json", t3_mcp_headers(s.grant.access_token, s.session), wire.timeout_ms) is .Some(spec) {
+        out.push(T3Effect.Send { wire_id: wire.id, spec, body: body.clone(), guarded: wire.kind is T3WireKind.Launch || wire.kind is T3WireKind.Send })
+    }
+}
+
+/// Start `initialize` unless it is already running.
+priv fn t3_ensure_session(mut s: T3NetState, mut out: Vec<T3Effect>) {
+    if s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Init || w.kind is T3WireKind.Initialized }) { return () }
+    s.session = T3Session {}
+    s.session_seq = s.session_seq + 1
+    let wire = t3_new_wire(mut s, T3WireKind.Init)
+    wire.sent = true
+    wire.session = s.session_seq
+    t3_post_mcp(s, wire, t3_init_body(wire.id), mut out)
+    s.wires.push(wire)
+}
+
+/// Queue one tool call, sending it now when the session is up.
+priv fn t3_call(mut s: T3NetState, move wire: T3Wire, tool: str, args: str, mut out: Vec<T3Effect>) -> u64 {
+    wire.tool = tool.clone()
+    wire.args = args.clone()
+    let id = wire.id
+    if s.session.ready {
+        wire.sent = true
+        wire.session = s.session_seq
+        t3_post_mcp(s, wire, t3_call_body(id, tool, args), mut out)
+        s.wires.push(wire)
+    } else {
+        s.wires.push(wire)
+        t3_ensure_session(mut s, mut out)
+    }
+    id
+}
+
+priv fn t3_flush_queued(mut s: T3NetState, mut out: Vec<T3Effect>) {
+    for i in 0..s.wires.len() {
+        if s.wires[i].sent { continue }
+        s.wires[i].sent = true
+        s.wires[i].session = s.session_seq
+        t3_post_mcp(s, s.wires[i], t3_call_body(s.wires[i].id, s.wires[i].tool, s.wires[i].args), mut out)
+    }
+}
+
+priv fn t3_drop_wire(mut s: T3NetState, id: u64, mut out: Vec<T3Effect>) {
+    if id == 0 { return () }
+    let was_sent = s.wires.any(|w: T3Wire| -> bool { w.id == id && w.sent })
+    s.wires.retain(|w: T3Wire| -> bool { w.id != id })
+    if was_sent { out.push(T3Effect.Cancel { wire_id: id }) }
+}
+
+/// Ask for the live model list; `search` widens it to models the short list leaves out.
+priv fn t3_refresh_catalog(mut s: T3NetState, search: str, mut out: Vec<T3Effect>) {
+    if s.wires.any(|w: T3Wire| -> bool { w.kind is T3WireKind.Catalog || w.kind is T3WireKind.Search }) { return () }
+    if search.len() > 0 { s.searching = s.saved_model.clone() }
+    let wire = t3_new_wire(mut s, if search.len() > 0 { T3WireKind.Search } else { T3WireKind.Catalog })
+    let args = if search.len() > 0 { "{\"search\":${jstr(search)}}" } else { "{}" }
+    let _ = t3_call(mut s, wire, "orchestrator_capabilities", args, mut out)
+}
+
+/// True when a launch or send may leave now. Otherwise it starts whatever has to happen first.
+priv fn t3_can_dispatch(mut s: T3NetState, needs_model: bool, now: T3Clock, mut out: Vec<T3Effect>) -> bool {
+    if !s.session.ready || s.last_ok_ns == 0 || now.ns > s.last_ok_ns + T3_FRESH_NS || (needs_model && !s.catalog.loaded) {
+        t3_refresh_catalog(mut s, "", mut out)
+        return false
+    }
+    if needs_model && s.searched != s.saved_model && s.catalog.needs_search(s.saved_model) {
+        t3_refresh_catalog(mut s, t3_model_search_term(s.saved_model), mut out)
+        return false
+    }
+    true
+}
+
+// --- Operation tables ---
+
+priv fn t3_op_index(s: T3NetState, sid: str) -> Option<u64> {
+    for i in 0..s.ops.len() { if s.ops[i].sid == sid { return .Some(i) } }
+    .None
+}
+
+/// Take an operation out of its table with whether it was detached. `op_gen == 0` matches any generation.
+priv fn t3_take(mut s: T3NetState, sid: str, op_gen: u64) -> Option<(T3Op, bool)> {
+    for i in 0..s.ops.len() {
+        if s.ops[i].sid == sid && (op_gen == 0 || s.ops[i].op_gen == op_gen) {
+            return .Some(((try s.ops.remove(i)).ok() ?? return .None, false))
+        }
+    }
+    for i in 0..s.detached.len() {
+        if s.detached[i].op.sid == sid && (op_gen == 0 || s.detached[i].op.op_gen == op_gen) {
+            let d = (try s.detached.remove(i)).ok() ?? return .None
+            return .Some((d.op, true))
+        }
+    }
+    .None
+}
+
+priv fn t3_put(mut s: T3NetState, move op: T3Op, detached: bool) {
+    // Cleaning up has nothing left to do without a thread.
+    if op.done || (detached && op.phase is T3Phase.Idle && op.thread_id.len() == 0) { return () }
+    if detached { s.detached.push(T3DetachedOp { op }) } else { s.ops.push(op) }
+}
+
+/// Advance every operation: check deadlines, then send whatever each one needs next.
+priv fn t3_drive_all(mut s: T3NetState, now: T3Clock, mut out: Vec<T3Effect>) {
+    let sids: Vec<str> = []
+    // A thread just seen to be only ours goes first: the look counts only now, and its answer freed a slot.
+    for d in s.detached { if d.op.sole_ns == now.ns { sids.push(d.op.sid.clone()) } }
+    for op in s.ops { sids.push(op.sid.clone()) }
+    for d in s.detached { if d.op.sole_ns != now.ns { sids.push(d.op.sid.clone()) } }
+    for sid in sids {
+        if t3_take(mut s, sid, 0) is .Some((op, detached)) {
+            t3_check_deadlines(mut s, mut op, detached, now, mut out)
+            t3_drive(mut s, mut op, detached, now, mut out)
+            t3_put(mut s, op, detached)
+        }
+    }
+}
+
+/// End every operation at once when the server or the sign-in is gone. Their rows stay for the next sweep.
+priv fn t3_drop_contact(mut s: T3NetState, code: u64, msg: str, mut out: Vec<T3Effect>) {
+    let wires = std.mem.take(mut s.wires)
+    for w in move wires {
+        if w.kind is T3WireKind.Revoke || w.kind is T3WireKind.RevokeQueued || w.kind is T3WireKind.Register || w.kind is T3WireKind.Token || w.kind is T3WireKind.StrayToken {
+            s.wires.push(w)
+        } else if w.sent {
+            out.push(T3Effect.Cancel { wire_id: w.id })
+        }
+    }
+    s.session = T3Session {}
+    s.session_retry_ns = 0
+    s.last_ok_ns = 0
+    let ops = std.mem.take(mut s.ops)
+    for op in move ops {
+        let cur = op
+        cur.wire = 0
+        t3_end_contact(mut s, mut cur, code, msg)
+        t3_put(mut s, cur, false)
+    }
+    for d in s.detached { t3_orphan_row(mut s.rows, d.op.sid) }
+    s.detached = []
+    // Whatever was left running is picked up once the server answers again.
+    if s.rows.any(|r: T3Row| -> bool { r.sid.len() == 0 }) { s.sweep_due_ns = 1 }
+}
+
+priv const T3_MSG_OFFLINE: str = "T3 Code isn't running. Start it, then press ↵ to try again."
+priv const T3_MSG_AUTH: str = "T3 Code needs you to sign in again. Press ↵ to reconnect."
+
+priv fn t3_auth_lost(mut s: T3NetState, mut out: Vec<T3Effect>) {
+    // A disconnect under way goes on to revoke without the rest of its cleanup.
+    if !(s.conn is T3Conn.Disconnecting) { t3_set_conn(mut s, T3Conn.AuthRequired) }
+    t3_drop_contact(mut s, 401, T3_MSG_AUTH, mut out)
+}
+
+priv fn t3_went_offline(mut s: T3NetState, mut out: Vec<T3Effect>) {
+    if !(s.conn is T3Conn.Disconnecting) { t3_set_conn(mut s, T3Conn.Offline) }
+    t3_drop_contact(mut s, 0, T3_MSG_OFFLINE, mut out)
+}
+
+/// Record that the server answered.
+priv fn t3_mark_ok(mut s: T3NetState, now: T3Clock) {
+    s.last_ok_ns = std.num.max(now.ns, 1)
+    if s.conn is T3Conn.Offline { t3_set_conn(mut s, T3Conn.Ready) }
+}
+
+// --- Replies ---
+
+/// Route one finished HTTP event to the request it answers.
+priv fn t3_net_on_http(mut s: T3NetState, wire_id: u64, ev: HttpEvent, now: T3Clock) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    let found: Option<T3Wire> = .None
+    for i in 0..s.wires.len() {
+        if s.wires[i].id == wire_id { found = (try s.wires.remove(i)).ok(); break () }
+    }
+    let wire = found ?? return out
+    match wire.kind {
+        T3WireKind.Register | T3WireKind.Token | T3WireKind.StrayToken | T3WireKind.Revoke | T3WireKind.RevokeQueued => t3_on_auth_reply(mut s, wire, ev, now, mut out)
+        T3WireKind.Initialized => {
+            if ev.kind is HttpEventKind.Response && ev.status >= 200 && ev.status <= 299 {
+                s.session.ready = true
+                t3_mark_ok(mut s, now)
+                t3_flush_queued(mut s, mut out)
+                if !s.catalog.loaded { t3_refresh_catalog(mut s, "", mut out) }
+            } else if ev.meta == "not_sent" { t3_retry_session(mut s, now) } else if ev.status == 401 { t3_auth_lost(mut s, mut out) } else { t3_went_offline(mut s, mut out) }
+        }
+        _ => t3_on_mcp_reply(mut s, wire, ev, now, mut out)
+    }
+    t3_drive_all(mut s, now, mut out)
+    t3_continue_disconnect(mut s, now, mut out)
+    out
+}
+
+priv fn t3_on_mcp_reply(mut s: T3NetState, move wire: T3Wire, ev: HttpEvent, now: T3Clock, mut out: Vec<T3Effect>) {
+    let reply = t3_decode(ev, wire.id)
+    match reply {
+        T3Reply.NotSent => {
+            t3_on_not_sent(mut s, wire, now, mut out)
+            return ()
+        }
+        T3Reply.Unauthorized => {
+            t3_auth_lost(mut s, mut out)
+            return ()
+        }
+        T3Reply.Data { .. } | T3Reply.Failure { .. } => t3_mark_ok(mut s, now)
+        T3Reply.SessionLost => {
+            // A late answer from an older session says nothing about the one set up since.
+            if wire.session == s.session_seq { s.session = T3Session {} }
+            if t3_tool_is_idempotent(wire.tool) && !wire.retried {
+                wire.retried = true
+                wire.sent = false
+                s.wires.push(wire)
+                if s.session.ready { t3_flush_queued(mut s, mut out) } else { t3_ensure_session(mut s, mut out) }
+                return ()
+            }
+        }
+        _ => ()
+    }
+    match wire.kind {
+        T3WireKind.Init => match reply {
+            T3Reply.Data { value } => {
+                let id = http_meta_get(ev.meta, "mcp-session-id")
+                let protocol = json_str(value, "protocolVersion")
+                s.session = T3Session { ready: false, id: if t3_session_id_ok(id) { id } else { "" }, protocol: if t3_session_id_ok(protocol) { protocol } else { T3_PROTOCOL } }
+                let next = t3_new_wire(mut s, T3WireKind.Initialized)
+                next.sent = true
+                t3_post_mcp(s, next, T3_INITIALIZED_BODY, mut out)
+                s.wires.push(next)
+            }
+            _ => t3_went_offline(mut s, mut out)
+        }
+        T3WireKind.Catalog | T3WireKind.Search => match reply {
+            T3Reply.Data { value } => {
+                if t3_decode_catalog(value) is .Some(cat) {
+                    if wire.kind is T3WireKind.Search {
+                        T3Catalog.merge(mut s.catalog, cat)
+                        s.searched = s.searching.clone()
+                    } else {
+                        s.catalog = cat
+                        s.searched = ""
+                    }
+                    s.events.push(T3Event.Status)
+                } else { t3_fail_unsent(mut s, "T3 Code sent a model list Switchblade can't read") }
+            }
+            T3Reply.Failure { msg, .. } => t3_fail_unsent(mut s, msg)
+            T3Reply.Unreachable => t3_went_offline(mut s, mut out)
+            // Only questions still waiting for the list depend on it. Others keep their own requests.
+            _ => t3_fail_unsent(mut s, "T3 Code didn't send its model list. Press ↵ to try again.")
+        }
+        T3WireKind.Unsettle => ()
+        _ => if t3_take(mut s, wire.sid, wire.op_gen) is .Some((op, detached)) {
+            op.wire = 0
+            t3_step(mut s, mut op, wire.kind, reply, detached, now, mut out)
+            t3_put(mut s, op, detached)
+        }
+    }
+}
+
+priv const T3_MSG_BUSY: str = "Switchblade is busy with other requests, so nothing was sent. Press ↵ to try again."
+
+priv fn t3_retry_session(mut s: T3NetState, now: T3Clock) {
+    s.session = T3Session {}
+    s.session_retry_ns = now.ns + 500 * OC_NS_PER_MS
+}
+
+/// Every request slot was taken. Whatever is going on goes on: only what never left is affected, and what has
+/// to be sent sooner or later is tried again without counting as a failed try.
+priv fn t3_on_not_sent(mut s: T3NetState, wire: T3Wire, now: T3Clock, mut out: Vec<T3Effect>) {
+    match wire.kind {
+        T3WireKind.Init => t3_retry_session(mut s, now)
+        T3WireKind.Catalog | T3WireKind.Search => t3_fail_unsent(mut s, T3_MSG_BUSY)
+        T3WireKind.Unsettle => ()
+        _ => if t3_take(mut s, wire.sid, wire.op_gen) is .Some((op, detached)) {
+            op.wire = 0
+            if wire.kind is T3WireKind.Launch || wire.kind is T3WireKind.Send {
+                t3_step(mut s, mut op, wire.kind, T3Reply.Failure { code: "not_sent", msg: T3_MSG_BUSY }, detached, now, mut out)
+            } else { op.retry_at_ns = now.ns + 500 * OC_NS_PER_MS }
+            t3_put(mut s, op, detached)
+        }
+    }
+}
+
+/// Fail conversations still waiting for the model list.
+priv fn t3_fail_unsent(mut s: T3NetState, msg: str) {
+    let sids: Vec<str> = []
+    for op in s.ops { if !op.sent && (op.phase is T3Phase.Launching || op.phase is T3Phase.Sending) { sids.push(op.sid.clone()) } }
+    for sid in sids {
+        if t3_take(mut s, sid, 0) is .Some((op, detached)) {
+            t3_end_contact(mut s, mut op, 0, msg)
+            t3_put(mut s, op, detached)
+        }
+    }
+}
+
+// --- Timers ---
+
+priv fn t3_net_tick(mut s: T3NetState, now: T3Clock) -> Vec<T3Effect> {
+    let out: Vec<T3Effect> = []
+    if (s.conn is T3Conn.Ready || s.conn is T3Conn.Offline) && !s.grant.is_live(now.s) { t3_auth_lost(mut s, mut out) }
+    if s.sweep_due_ns > 0 && now.ns >= s.sweep_due_ns && s.conn is T3Conn.Ready { t3_sweep(mut s, mut out) }
+    if s.session_retry_ns > 0 && now.ns >= s.session_retry_ns {
+        s.session_retry_ns = 0
+        if !s.session.ready && s.wires.any(|w: T3Wire| -> bool { !w.sent }) { t3_ensure_session(mut s, mut out) }
+    }
+    t3_drive_all(mut s, now, mut out)
+    t3_continue_disconnect(mut s, now, mut out)
+    out
+}
+
+/// Milliseconds until a conversation needs a retry or passes a deadline.
+@budget(max_heap_allocs: 0)
+priv fn t3_net_next_wait_ms(s: T3NetState, now_ns: u64) -> u64 {
+    let due: u64 = if s.conn is T3Conn.Disconnecting { s.disconnect_ns + T3_DISCONNECT_BUDGET_NS } else if s.conn is T3Conn.Ready { s.sweep_due_ns } else { 0 }
+    let wait = if due > 0 { occ_due_ms(due, now_ns) } else { OC_NO_WAIT_MS }
+    if s.session_retry_ns > 0 { wait = std.num.min(wait, occ_due_ms(s.session_retry_ns, now_ns)) }
+    for i in 0..s.ops.len() { wait = std.num.min(wait, t3_op_wait_ms(s.ops[i], now_ns)) }
+    for i in 0..s.detached.len() { wait = std.num.min(wait, t3_op_wait_ms(s.detached[i].op, now_ns)) }
+    wait
+}

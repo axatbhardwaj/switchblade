@@ -66,6 +66,7 @@ pub const HTTP_STREAM: u64 = 2
 pub const HTTP_STOP_HEAD: u64 = 4
 pub const HTTP_PUBLIC_ONLY: u64 = 8
 pub const HTTP_RETAIN_METRICS: u64 = 16
+pub const HTTP_NO_PROXY: u64 = 32
 
 /// Hyperkey config bits for `DesktopHost.hyperkey_set` (`SWITCHBLADE_HYPERKEY_*` in `mac/switchblade_abi.h`).
 pub const HYPERKEY_ON: u64 = 1
@@ -289,6 +290,10 @@ pub extern service DesktopHost {
     fn http_send(host: u64, req_id: u64, spec: [u8], body: [u8]) -> u64 = "switchblade_mac_http_send"
     fn http_cancel(host: u64, req_id: u64) -> u64 = "switchblade_mac_http_cancel"
     fn http_drain(host: u64, mut buf: [u8]) -> u64 = "switchblade_mac_http_drain"
+    /// T3 Code sign-in listener (Linux; 0 elsewhere). The buffers carry secrets.
+    fn t3_oauth_start(host: u64, timeout_ms: u64, mut buf: [u8]) -> u64 = "switchblade_mac_t3_oauth_start"
+    fn t3_oauth_poll(host: u64, mut buf: [u8]) -> u64 = "switchblade_mac_t3_oauth_poll"
+    fn t3_oauth_cancel(host: u64) -> u64 = "switchblade_mac_t3_oauth_cancel"
     fn image_to_png(host: u64, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: [u8]) -> u64 = "switchblade_mac_image_to_png"
     /// `flags` bit 0 asks for permission, bit 1 may launch the local provider (never set for
     /// hidden background refreshes).
