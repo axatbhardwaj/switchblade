@@ -546,8 +546,8 @@ priv fn chat_t3_empty_state(server: OcServerStatus, enter: str) -> EmptyState {
         OcConnState.AuthRequired => EmptyState { symbol: "key", headline: "Reconnect T3 Code", message: "Sign in again in your browser to keep asking", hint_label: "Reconnect", hint_keys: "↵" }
         OcConnState.OfflineInstalled | OcConnState.OfflineMissing => EmptyState { symbol: "bolt.slash", headline: "T3 Code isn’t running", message: "Start T3 Code, then try again", hint_label: "Try Again", hint_keys: "↵" }
         OcConnState.NoModels => EmptyState { symbol: "cpu", headline: "No models ready", message: "Sign in to a provider in T3 Code, then try again", hint_label: "Try Again", hint_keys: "↵" }
-        OcConnState.Unknown | OcConnState.Connected => if server.has_earlier_run {
-            EmptyState { symbol: CHAT_SYMBOL, headline: "Ask T3 Code", message: "An earlier run may still be running in T3", hint_label: if server.earlier_run_link { "Inspect" } else { "Dismiss" }, hint_keys: if server.earlier_run_link { "⌘J" } else { "⌘N" } }
+        OcConnState.Unknown | OcConnState.Connected => if server.earlier_run is .Some(r) {
+            EmptyState { symbol: CHAT_SYMBOL, headline: "Ask T3 Code", message: "An earlier run may still be running in T3", hint_label: if t3_link_ok(r.link) { "Inspect" } else { "Dismiss" }, hint_keys: if t3_link_ok(r.link) { "⌘J" } else { "⌘N" } }
         } else {
             EmptyState { symbol: CHAT_SYMBOL, headline: "Ask T3 Code", message: "Type a question above and press $enter" }
         }
