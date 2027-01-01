@@ -259,7 +259,14 @@ priv fn app_t3_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs
 /// Stopping… shows exactly while the client stops a conversation's run, whoever started the stop.
 priv fn app_t3_sync_stopping(mut st: LauncherState) {
     if !st.is_live() { return () }
-    if st.chat.backend is AiBackend.T3Code { st.chat.stopping = t3_net_stopping(st.live.http.t3, ChatState.session_id(st.chat)) }
+    if st.chat.backend is AiBackend.T3Code {
+        st.chat.stopping = t3_net_stopping(st.live.http.t3, ChatState.session_id(st.chat))
+        let none = app_t3_nothing_to_open(st)
+        if st.chat.server.nothing_to_open != none {
+            st.chat.server.nothing_to_open = none
+            st.dirty = true
+        }
+    }
     if st.live.ai.stash is .Some(old) && old.backend is AiBackend.T3Code {
         let on = t3_net_stopping(st.live.http.t3, ChatState.session_id(old))
         if old.stopping != on {
@@ -508,7 +515,7 @@ priv fn app_t3_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) 
             t3_forget_row(mut st.live.http.t3, r, mut effs)
             app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
             app_ai_sync_server(mut st)
-            app_set_toast(mut st, "Dismissed. That run isn't listed here any more", now_ns)
+            app_set_toast(mut st, if st.live.http.t3.ledger_dirty { "Dismissed for now. It couldn't be saved, so the run may be back after a restart" } else { "Dismissed. That run isn't listed here any more" }, now_ns)
             return ()
         }
     }
