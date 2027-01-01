@@ -54,7 +54,7 @@ test "a picture is refused at once, however it comes in, and never shows on a wa
                     provide { CaPasteClip("", copy.clone()), CaUnlinkStore } { app_handle_key(mut st, mut vs, host, 'v', MOD_CMD, now) }
                     assert !(std.sys.Fs.exists(copy) ?? true)
                 } else { app_chat_handle_dropped_files(mut st, mut vs, host, img, now) }
-                assert st.chat.attachments.len() == 0 && st.overlay.toast.contains("aren't supported on T3 Code")
+                assert st.chat.attachments.len() == 0 && st.overlay.toast == "Attachments aren't supported on T3 Code yet — press Ctrl+J to continue in T3 Code"
                 t3t_reply(mut st, mut vs, host, "t3_thread_interrupt", t3t_status("run-1", "interrupted"))
                 app_t3_tick(mut st, host, now)
                 assert t3h_asked("And then?") == 1 && st.query == "Next draft"
@@ -65,8 +65,67 @@ test "a picture is refused at once, however it comes in, and never shows on a wa
             let st = t3t_launcher(ViewMode.Root)
             app_set_query_plain(mut st, "summarize this")
             app_chat_handle_dropped_files(mut st, mut vs, host, img, std.sys.Clock.now())
-            assert st.mode is ViewMode.Root && st.query == "summarize this" && st.chat.attachments.len() == 0
+            assert st.mode is ViewMode.Root && st.query == "summarize this" && st.chat.attachments.len() == 0 && st.overlay.toast == "Attachments aren't supported on T3 Code yet"
         }
         std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "a button says what it does: only Send sends, and a draft waits for it" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            for (conn, label) in [(T3Conn.Offline, "Try Again"), (T3Conn.AuthRequired, "Reconnect")] { for way in ["click", "late click", "key"] {
+                HttpSimControl.reset()
+                let vs = LauncherViewState.new()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                st.live.http.t3.conn = conn
+                app_ai_sync_server(mut st)
+                app_set_query_plain(mut st, "My draft")
+                st.chat.ctx = ContextAttachment.from_clipboard_text("A clip")
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Chat, headless: true, platform: st.platform }, 1764590400, now)
+                assert vt_find_footer_hit(vs, "Send") is .None
+                let hit = vt_find_footer_hit(vs, label) ?? { assert false; return () }
+                // The server can be back between the frame and the click.
+                if way == "late click" {
+                    st.live.http.t3.conn = T3Conn.Ready
+                    app_ai_sync_server(mut st)
+                }
+                if way == "key" { app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now) } else { app_handle_mouse_down(mut st, mut vs, host, hit.x + hit.w * 0.5, hit.y + hit.h * 0.5, 0, now) }
+                if way != "late click" { assert if conn == T3Conn.Offline { st.live.t3.probe } else { st.live.t3.request is T3Request.Connect } }
+                st.live.t3.request = T3Request.None
+                // T3 Code is back.
+                st.live.http.t3.conn = T3Conn.Ready
+                app_t3_tick(mut st, host, now)
+                app_ai_sync_server(mut st)
+                app_t3_tick(mut st, host, now)
+                assert st.chat.turns.len() == 0 && st.query == "My draft" && st.chat.ctx.attached
+                assert !t3t_bodies().any(|b: str| -> bool { b.contains("My draft") || b.contains("A clip") })
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Chat, headless: true, platform: st.platform }, 1764590400, now)
+                let send = vt_find_footer_hit(vs, "Send") ?? { assert false; return () }
+                app_handle_mouse_down(mut st, mut vs, host, send.x + send.w * 0.5, send.y + send.h * 0.5, 0, now)
+                assert t3h_asked("My draft") == 1 && st.query == "" && t3t_bodies().any(|b: str| -> bool { b.contains("My draft") && b.contains("A clip") })
+            } }
+        }
+    }
+}
+
+test "Open in T3 Code is offered once there is something to open" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let now = std.sys.Clock.now()
+            let st = t3t_launcher(ViewMode.Chat)
+            app_chat_submit(mut st, host, "Why?", now)
+            for linked in [false, true] {
+                if linked { t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK) }
+                app_t3_tick(mut st, host, now)
+                render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Chat, headless: true, platform: st.platform }, 1764590400, now)
+                assert (vt_find_footer_hit(vs, "Open in T3 Code") is .Some) == linked
+                assert build_chat_actions(st.chat).any(|a: RowAction| -> bool { a.kind is RowActionKind.ChatOpenInOpenCode }) == linked
+            }
+        }
     }
 }
