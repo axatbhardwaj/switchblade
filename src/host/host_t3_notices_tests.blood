@@ -331,3 +331,18 @@ test "a draft never moves to the other backend when another launcher switched T3
         }
     }
 }
+
+test "a dismissal that can't be saved says that the run may be back" {
+    provide { std.sys.Host, AppTest } {
+        for broken in [false, true] {
+            provide { HttpSimStore, Http.Sim } {
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let st = t3t_launcher(ViewMode.Chat)
+                st.live.http.t3.rows = [T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Uncertain, request_id: "sb-1", created_s: 1 }]
+                if broken { provide { StoreReadOnly } { app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, std.sys.Clock.now()) } } else { app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, std.sys.Clock.now()) }
+                assert st.live.http.t3.rows.len() == 0 && st.overlay.toast.contains("after a restart") == broken
+            }
+        }
+    }
+}
