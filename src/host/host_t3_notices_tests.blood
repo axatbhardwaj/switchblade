@@ -270,7 +270,8 @@ test "a lost chat without a link can be dismissed, also after a restart" {
             st.live.http.t3.rows = [linked, lost, other]
             // The one that can be opened comes first. Then the newest of the others.
             for (left, label) in [(3u64, "Inspect"), (2, "Dismiss"), (1, "Dismiss")] {
-                app_ai_sync_server(mut st)
+                // Nobody refreshes the chat by hand.
+                app_t3_tick(mut st, host, now)
                 assert st.live.http.t3.rows.len() == left && chat_t3_empty_state(st.chat.server, "↵").hint_label == label
                 if label == "Dismiss" {
                     app_handle_key(mut st, mut vs, host, 'j', MOD_CMD, now)
@@ -287,7 +288,7 @@ test "a lost chat without a link can be dismissed, also after a restart" {
             app_set_query_plain(mut st, "My draft")
             app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
             assert st.query == "" && st.overlay.toast == "New thread"
-            assert st.live.http.t3.rows.len() == 0 && !st.chat.server.has_earlier_run && t3t_bodies().len() == 0
+            assert st.live.http.t3.rows.len() == 0 && st.chat.server.earlier_run is .None && t3t_bodies().len() == 0
             assert app_t3_disconnect_notice(st, T3RevokeEnd.Revoked, true) == ""
         }
     }
@@ -340,9 +341,50 @@ test "a dismissal that can't be saved says that the run may be back" {
                 let vs = LauncherViewState.new()
                 let st = t3t_launcher(ViewMode.Chat)
                 st.live.http.t3.rows = [T3Row { grant_id: T3T_GRANT_ID, kind: T3RowKind.Uncertain, request_id: "sb-1", created_s: 1 }]
+                app_t3_tick(mut st, host, std.sys.Clock.now())
                 if broken { provide { StoreReadOnly } { app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, std.sys.Clock.now()) } } else { app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, std.sys.Clock.now()) }
                 assert st.live.http.t3.rows.len() == 0 && st.overlay.toast.contains("after a restart") == broken
             }
+        }
+    }
+}
+
+test "New Thread and Open in T3 Code act on the run the chat shows, also when another one is lost meanwhile" {
+    provide { std.sys.Host, AppTest } {
+        provide { HttpSimStore, Http.Sim, ClipboardSimStore, Clipboard.Sim } {
+            let keys: Vec<u32> = ['n', 'j']
+            for key in keys { for seen in [false, true] {
+                HttpSimControl.reset()
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let now = std.sys.Clock.now()
+                let st = t3t_launcher(ViewMode.Chat)
+                // An earlier launch was never confirmed. Another question runs, and its chat is left.
+                st.live.http.t3.rows = [T3Row { grant_id: "ffeeddccbbaa99887766554433221100", kind: T3RowKind.Uncertain, request_id: "sb-old", created_s: 1 }]
+                app_chat_submit(mut st, host, "Why?", now)
+                t3t_reply(mut st, mut vs, host, "t3_thread_launch", T3T_ACK)
+                app_handle_key(mut st, mut vs, host, 'n', MOD_CMD, now)
+                app_t3_tick(mut st, host, now)
+                assert st.chat.turns.len() == 0 && chat_t3_empty_state(st.chat.server, "↵").hint_label == "Dismiss"
+                if seen {
+                    // Its stop fails, so nobody knows about that one either. It has a link, and the chat says so.
+                    st.dirty = false
+                    t3t_reply(mut st, mut vs, host, "t3_thread_interrupt", "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":\"run_not_found\",\"message\":\"\"}")
+                    app_t3_tick(mut st, host, now)
+                    assert st.dirty && st.live.http.t3.rows.len() == 2
+                } else {
+                    // The list changes after the last frame, right before the key.
+                    for i in 0..st.live.http.t3.rows.len() { if st.live.http.t3.rows[i].link == T3T_LINK { st.live.http.t3.rows[i].kind = T3RowKind.Uncertain } }
+                }
+                assert st.live.http.t3.rows.any(|r: T3Row| -> bool { r.kind is T3RowKind.Uncertain && r.link == T3T_LINK })
+                let says = chat_t3_empty_state(st.chat.server, "↵").hint_label
+                assert says == (if seen { "Inspect" } else { "Dismiss" })
+                app_handle_key(mut st, mut vs, host, key, MOD_CMD, now)
+                // What is gone is what was shown. The other one is still there.
+                if says == "Inspect" { assert st.live.http.t3.rows.len() == 1 && st.live.http.t3.rows[0].request_id == "sb-old" } else {
+                    assert st.live.http.t3.rows.any(|r: T3Row| -> bool { r.link == T3T_LINK }) && st.live.http.t3.rows.len() == (if key == 'n' { 1 } else { 2 })
+                }
+            } }
         }
     }
 }
