@@ -36,6 +36,8 @@ pub struct T3HostState {
     pub replaced: bool = false
     /// Messages the user has to act on and hasn't seen yet.
     pub unseen: Vec<str> = []
+    /// The lost run the last frame showed. New Thread and Open in T3 Code on a blank chat are about this one only.
+    pub shown_run: Option<T3Row> = Option<T3Row>.None
 }
 
 priv const T3_REVOKE_RETRY_NS: u64 = 60_000_000_000
@@ -516,7 +518,7 @@ priv fn app_t3_detach(mut st: LauncherState, host: HostHandle, sid: str, dismiss
 priv fn app_t3_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
     if st.chat.backend is AiBackend.T3Code && st.is_live() {
         let sid = ChatState.session_id(st.chat)
-        if t3_net_is_spent(st.live.http.t3, sid) { app_t3_detach(mut st, host, sid, true, now_ns) } else if st.chat.turns.len() == 0 && st.chat.server.earlier_run is .Some(r) {
+        if t3_net_is_spent(st.live.http.t3, sid) { app_t3_detach(mut st, host, sid, true, now_ns) } else if st.chat.turns.len() == 0 && st.live.t3.shown_run is .Some(r) {
             let effs: Vec<T3Effect> = []
             t3_forget_row(mut st.live.http.t3, r, mut effs)
             app_t3_run_effects(mut st, host, move effs, app_t3_clock(st, now_ns))
