@@ -28,6 +28,8 @@ priv fn t3_has_files(home: str) -> bool needs { std.sys.Fs } {
 priv fn t3_hold_dir(home: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(t3_config_dir(home), std.sys.OpenHow.ReadNonBlockNoFollow)?
     errdefer std.sys.Fs.close_quiet(move fd)
+    // Something else can have taken its place since the last look. Only a folder gets its mode changed.
+    if !(std.sys.Fs.stat_fd(fd)?.kind is std.sys.FileKind.Dir) { fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: t3_config_dir(home) } }
     std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
     std.sys.set_file_mode(fd, 448)?
     std.os.into_raw(move fd)
