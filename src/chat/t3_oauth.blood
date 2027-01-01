@@ -40,6 +40,7 @@ pub enum T3RowKind {
 }
 
 /// One thread Switchblade owns, written before each launch or send so a crash never loses it.
+@derive(Eq)
 pub struct T3Row {
     pub grant_id: str = ""
     pub kind: T3RowKind = T3RowKind.PendingLaunch
