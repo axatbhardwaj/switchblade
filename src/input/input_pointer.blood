@@ -164,6 +164,11 @@ priv fn app_handle_footer_hint_click(mut st: LauncherState, mut vs: LauncherView
         app_open_actions(mut st, host)
         return true
     }
+    if st.mode is ViewMode.Chat && st.chat.backend is AiBackend.T3Code && (label == "Try Again" || label == "Reconnect") {
+        // Never by way of Return: the server can be back since the button was drawn, and then Return sends.
+        let _ = app_ai_t3_setup_action(mut st, now_ns)
+        return true
+    }
     match st.mode {
         ViewMode.Camera => return false
         ViewMode.Windows => if st.live.windows.cmd_tab_hold {
