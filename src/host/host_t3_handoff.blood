@@ -75,7 +75,7 @@ priv fn app_t3_handoff(mut st: LauncherState, host: HostHandle, now_ns: u64) nee
     let clock = app_t3_clock(st, now_ns)
     let sid = ChatState.session_id(st.chat)
     let link = t3_net_link(st.live.http.t3, sid)
-    let old_row = if link.len() == 0 && st.chat.turns.len() == 0 { st.chat.server.earlier_run.clone() } else { Option<T3Row>.None }
+    let old_row = if link.len() == 0 && st.chat.turns.len() == 0 { st.live.t3.shown_run.clone() } else { Option<T3Row>.None }
     if old_row is .Some(r) { link = r.link.clone() }
     if !t3_link_ok(link) {
         app_set_toast(mut st, if old_row is .Some { "That run has no link. Look for it in T3 Code" } else if st.chat.turns.len() == 0 { "Send a message first to open in T3 Code" } else { "No T3 Code thread to open yet" }, now_ns)
